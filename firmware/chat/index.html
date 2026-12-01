@@ -682,13 +682,16 @@ function renderLoc(p) {
   if (!peer) {
     text = f ? `No position from ${f} yet` : 'No position from the other board yet';
   } else {
+    // Age -1: the board saved this position before it restarted, so how old it is is unknown.
+    const restored = peer.age < 0;
     const age = peer.age + (Date.now() - peer.t) / 1000;
-    stale = age > STALE_S;
+    stale = restored || age > STALE_S;
+    const when = restored ? nb('before restart') : ago(age);
     if (peer.dist < 0) text = `${f} is sharing its position, waiting for your own GPS`;
-    else if (peer.dist < NEARBY_M) text = `${f} · nearby · ${ago(age)}`;
+    else if (peer.dist < NEARBY_M) text = `${f} · nearby · ${when}`;
     else {
       arrow = peer.bearing;
-      text = `${f} · ${distance(peer.dist)} · ${nb(`${Math.round(peer.bearing)}° ${point(peer.bearing)}`)} · ${ago(age)}`;
+      text = `${f} · ${distance(peer.dist)} · ${nb(`${Math.round(peer.bearing)}° ${point(peer.bearing)}`)} · ${when}`;
     }
     p.friend.title = `${f} at ${peer.lat.toFixed(6)}, ${peer.lon.toFixed(6)} · ${signal(peer)}`;
   }
