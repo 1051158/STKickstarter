@@ -122,7 +122,7 @@ Someone in range can record a packet and send it again later. The boards drop th
 
 A phone or laptop can give a board its group, its own name and the names of its friends over Bluetooth LE ([#7](https://github.com/1051158/STKickstarter/issues/7)). Setup is off by default, so the board doesn't advertise.
 
-To open the setup window, hold the USER button for 3 seconds, or send `SETUP on` over serial. The board then advertises as `Buddy-<ID>` (for example `Buddy-0E58`) for 2 minutes and shows a random 6-digit code on its screen. Over serial it prints `SETUP open`, but not the code. The client connects and writes that code to the unlock characteristic. Before that, the board ignores every write and prints `SETUP locked`. Reads of the name and friends come back empty until then too. Only the connection that wrote the code may read or write, so a second client that connected earlier gets nothing. After three wrong codes the window closes.
+To open the setup window, hold the USER button for 3 seconds, or send `SETUP on` over serial. The board then advertises as `Buddy-<ID>` (for example `Buddy-0E58`) for 2 minutes and shows a random 6-digit code on its screen. Over serial it prints `SETUP open`, but not the code. The client connects and writes that code to the unlock characteristic. Before that, the board ignores every write and prints `SETUP locked`. Reads of the name and friends come back empty until then too. The board takes one connection at a time, only that connection may read or write after the code, and it clears the name and friends it sent when the client disconnects. After three wrong codes the window closes.
 
 The window closes, and the board prints `SETUP closed`, when:
 

@@ -716,6 +716,9 @@ struct SetupCallbacks : NimBLEServerCallbacks, NimBLECharacteristicCallbacks {
 
   void onDisconnect(NimBLEServer *, NimBLEConnInfo &info, int) override {
     if (info.getConnHandle() == unlockedConn) unlockedConn = BLE_HS_CONN_HANDLE_NONE;
+    // A long read's follow-up parts skip onRead and send the stored value, so don't leave it for the next client.
+    nameChr->setValue("");
+    friendsChr->setValue("");
     if (wrote) bleEvent(EV_CLOSE);
   }
 
