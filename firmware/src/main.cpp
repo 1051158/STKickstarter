@@ -5,15 +5,18 @@
 //
 // Serial, host to board:  INFO | SEND <n> <text> | READ <from> <n> | GROUP <id hex8> <key hex32> | GROUP demo
 // Serial, board to host:  ID <id> | SENT <n> | DELIVERED <n> <rssi> <snr> | FAILED <n>
-//                         MSG <from> <n> <rssi> <snr> <text> | READ <from> <n> | ERR <text>
+//                         MSG <from> <n> <rssi> <snr> <text> | READ <from> <n> | ERR <text> | LAST <from> <text>
 //                         PRESET <n> <text>: the user sent a preset message with the button
-//                         GROUP <id hex8> | FOREIGN <gid hex8> <rssi> <frame hex> | BADTAG <rssi>
+//                         GROUP <id hex8> | FOREIGN <gid hex8> <rssi> <frame hex> | BADTAG <rssi> | REPLAY <from> <ctr>
+// Test tools:             SNIFF on|off prints RAW <frame hex> for every frame | RAWTX <frame hex> sends bytes as they are
 // Location, host to board: FINDME | SETPOS <lat> <lon> | SETPOS off
 // Location, board to host: GPS <fix 0|1|2> <sats> <lat> <lon> <kmh> <course> <hdop>
 //                          PEER <id> <lat> <lon> <age_s> <dist_m> <bearing> <rssi> <snr> | FINDME <from> | FINDSENT
+//                          age_s is -1 for a position saved before a restart
 // Radio packets:          M <from> <n> <text> | A <acker> <origFrom> <n> | R <reader> <origFrom> <n>
 //                         P <from> <lat> <lon> | F <from>
 // Each radio packet travels encrypted for one group: [group ID 4][nonce 12][AES-128-GCM ciphertext][tag 16].
+// The plaintext starts with the sender's 4-byte frame counter, so a recorded packet can't be replayed.
 #include <Arduino.h>
 #include <Preferences.h>
 #include <mbedtls/gcm.h>
@@ -74,6 +77,10 @@
 #define NONCE_LEN 12
 #define TAG_LEN 16
 #define OVERHEAD (GID_LEN + NONCE_LEN + TAG_LEN)  // 32 bytes on every radio packet
+#define CTR_LEN 4
+#define CTR_BLOCK 256         // counters reserved in flash per write
+#define MAX_SENDERS 16
+#define SAVE_EVERY_MS 60000   // flash wears out after ~100k erases, so changes wait up to a minute
 
 // Built-in demo group, used until a group is set. BLE setup (#7) will replace it.
 const uint8_t DEMO_GID[GID_LEN] = {0xDE, 0x30, 0x00, 0x01};
@@ -101,8 +108,20 @@ struct Peer {
   double lat, lon;
   uint32_t at;
   float rssi, snr;
+  bool restored;  // saved before a restart, so its age is unknown
 };
 Peer peers[MAX_PEERS];
+
+// Highest frame counter heard per sender, to drop replays
+struct Sender {
+  char id[5];
+  uint32_t ctr;
+  uint32_t at;
+};
+Sender senders[MAX_SENDERS];
+uint32_t txCtr = 0, txCtrEnd = 0;  // own counter and the end of the block reserved in flash
+bool peersDirty = false, sendersDirty = false, sniff = false;
+uint32_t savedAt = 0;
 
 bool simPos = false;  // test position from SETPOS, for indoor testing
 double simLat = 0, simLon = 0;
@@ -192,7 +211,8 @@ void drawLocate() {
     tft.print("in de buurt");
   } else {
     uint32_t age = (millis() - p->at) / 1000;
-    tft.setTextColor(age > PEER_STALE_S ? ST77XX_RED : ST77XX_YELLOW);
+    bool stale = p->restored || age > PEER_STALE_S;
+    tft.setTextColor(stale ? ST77XX_RED : ST77XX_YELLOW);
     tft.printf("Vriend %s", p->id);
     if (own) {
       double dist = TinyGPSPlus::distanceBetween(lat, lon, p->lat, p->lon);
@@ -225,9 +245,15 @@ void drawLocate() {
       tft.setCursor(84, 26);
       tft.print("eigen GPS");
     }
-    tft.setTextColor(ST77XX_WHITE);
-    tft.setCursor(84, 46);
-    tft.printf("%lus geleden", age);
+    if (p->restored) {
+      tft.setTextColor(ST77XX_RED);
+      tft.setCursor(82, 46);  // 13 characters only fit from x 82
+      tft.print("voor herstart");
+    } else {
+      tft.setTextColor(ST77XX_WHITE);
+      tft.setCursor(84, 46);
+      tft.printf("%lus geleden", age);
+    }
   }
   if (!p || !own) {
     tft.setTextSize(3);
@@ -312,23 +338,98 @@ void showStats() {
   tft.print(lastText.substring(0, 26 * 6));
 }
 
-// Encrypts the text packet for our group; the group ID goes along unencrypted but authenticated.
+void sendFrame(const uint8_t *frame, size_t len) {
+  int state = radio.transmit(frame, len);
+  if (state != RADIOLIB_ERR_NONE) Serial.printf("ERR radio tx %d\n", state);
+  rxFlag = false;
+  radio.startReceive();
+}
+
+// Encrypts [counter][text packet] for our group; the group ID goes along unencrypted but authenticated.
 void transmit(const String &packet) {
-  size_t len = packet.length();
-  uint8_t frame[256];
+  size_t len = CTR_LEN + packet.length();
+  uint8_t frame[256], plain[256];
   if (len > sizeof(frame) - OVERHEAD) {
     Serial.printf("ERR packet too long\n");
     return;
   }
+  // Reserve the next block of counters before using it, so a restart never reuses one.
+  if (txCtr == txCtrEnd) prefs.putUInt("ctr", txCtrEnd += CTR_BLOCK);
+  memcpy(plain, &txCtr, CTR_LEN);  // little-endian on the ESP32
+  txCtr++;
+  memcpy(plain + CTR_LEN, packet.c_str(), packet.length());
   memcpy(frame, groupId, GID_LEN);
   esp_fill_random(frame + GID_LEN, NONCE_LEN);
-  mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, len, frame + GID_LEN, NONCE_LEN, groupId, GID_LEN,
-                            (const uint8_t *)packet.c_str(), frame + GID_LEN + NONCE_LEN, TAG_LEN,
-                            frame + GID_LEN + NONCE_LEN + len);
-  int state = radio.transmit(frame, len + OVERHEAD);
-  if (state != RADIOLIB_ERR_NONE) Serial.printf("ERR radio tx %d\n", state);
-  rxFlag = false;
-  radio.startReceive();
+  mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, len, frame + GID_LEN, NONCE_LEN, groupId, GID_LEN, plain,
+                            frame + GID_LEN + NONCE_LEN, TAG_LEN, frame + GID_LEN + NONCE_LEN + len);
+  sendFrame(frame, len + OVERHEAD);
+}
+
+// The replay table is saved per group: rejoining a group brings its counters back, so its old packets stay out.
+const char *sendersKey() {
+  static char key[10];
+  snprintf(key, sizeof(key), "s%02x%02x%02x%02x", groupId[0], groupId[1], groupId[2], groupId[3]);
+  return key;
+}
+
+void loadSenders() {
+  memset(senders, 0, sizeof(senders));
+  if (prefs.getBytesLength(sendersKey()) == sizeof(senders)) prefs.getBytes(sendersKey(), senders, sizeof(senders));
+  for (auto &s : senders) s.at = 0;  // millis from before the restart mean nothing now
+}
+
+// Saved data: the replay table, the peers and the last message. Restored at boot.
+void saveState() {
+  if (peersDirty) prefs.putBytes("peers", peers, sizeof(peers));
+  if (sendersDirty) prefs.putBytes(sendersKey(), senders, sizeof(senders));
+  peersDirty = sendersDirty = false;
+  savedAt = millis();
+}
+
+void restoreState() {
+  if (prefs.getBytesLength("peers") == sizeof(peers)) prefs.getBytes("peers", peers, sizeof(peers));
+  for (auto &p : peers) {
+    p.restored = p.used;
+    p.at = 0;  // millis from before the restart mean nothing now
+  }
+  loadSenders();
+  String last = prefs.getString("last");
+  int space = last.indexOf(' ');
+  if (space == 4) {
+    strcpy(lastFrom, last.substring(0, 4).c_str());
+    lastText = last.substring(5);
+  }
+}
+
+// On a group change: the peers and last message go, the replay table becomes the new group's.
+void forgetState() {
+  memset(peers, 0, sizeof(peers));
+  strcpy(lastFrom, "-");
+  lastText = "";
+  peersDirty = false;
+  prefs.remove("peers");
+  prefs.remove("last");
+  loadSenders();
+}
+
+// True if the counter is newer than the last one from this sender. A new sender is saved right away.
+bool freshCounter(const char *from, uint32_t ctr) {
+  Sender *slot = nullptr;
+  for (auto &s : senders)
+    if (strcmp(s.id, from) == 0) slot = &s;
+  if (slot && ctr <= slot->ctr) return false;
+  bool isNew = !slot;
+  if (isNew) {
+    slot = &senders[0];  // an empty slot, else the sender heard longest ago
+    for (auto &s : senders)
+      if (!s.id[0] || (slot->id[0] && (int32_t)(s.at - slot->at) < 0)) slot = &s;
+    strcpy(slot->id, from);
+  }
+  slot->ctr = ctr;
+  slot->at = millis();
+  sendersDirty = true;
+  if (isNew) saveState();
+  return true;
 }
 
 // Retries arrive within ~8 s. The window stops a restarted Mac app that reuses numbers from being muted.
@@ -361,6 +462,7 @@ void handleRadio(const String &pkt) {
     for (unsigned i = 0; i < lastText.length(); i++)
       if ((uint8_t)lastText[i] < 0x20 || lastText[i] == 0x7F) lastText.setCharAt(i, ' ');  // keep one line per message on serial
     recvCount++;
+    prefs.putString("last", String(a) + " " + lastText);
     Serial.printf("MSG %s %u %.0f %.1f %s\n", a, n, rssi, snr, lastText.c_str());
     screen = CHAT;
     drawScreen();
@@ -384,11 +486,14 @@ void handleRadio(const String &pkt) {
     Peer *slot = nullptr;
     for (auto &p : peers)
       if (p.used && strcmp(p.id, a) == 0) slot = &p;
+    bool isNew = !slot;
     for (auto &p : peers)
       if (!slot && !p.used) slot = &p;
     if (!slot) slot = &peers[0];
-    *slot = {true, "", plat, plon, millis(), rssi, snr};
+    *slot = {true, "", plat, plon, millis(), rssi, snr, false};
     strcpy(slot->id, a);
+    peersDirty = true;
+    if (isNew) saveState();
     nextReportAt = 0;  // report the new position right away
   } else if (kind == 'F' && sscanf(pkt.c_str(), "F %4s", a) == 1 && strcmp(a, myId) != 0) {
     strcpy(flashFrom, a);
@@ -410,9 +515,18 @@ bool fromHex(const char *s, uint8_t *out, size_t n) {
   return true;
 }
 
-// Drops frames for other groups and frames that fail the tag check, then hands the text packet on.
+void printLast() {
+  if (lastText.length()) Serial.printf("LAST %s %s\n", lastFrom, lastText.c_str());
+}
+
+// Drops frames for other groups, frames that fail the tag check and replays, then hands the text packet on.
 void receiveFrame(const uint8_t *frame, size_t len) {
-  if (len < OVERHEAD) return;
+  if (sniff) {
+    char raw[2 * 256 + 1];
+    toHex(frame, len, raw);
+    Serial.printf("RAW %s\n", raw);
+  }
+  if (len < OVERHEAD + CTR_LEN) return;
   float rssi = radio.getRSSI();
   char hex[2 * 24 + 1];
   if (memcmp(frame, groupId, GID_LEN) != 0) {
@@ -430,7 +544,20 @@ void receiveFrame(const uint8_t *frame, size_t len) {
     return;
   }
   text[textLen] = 0;
-  handleRadio(String(text));
+  uint32_t ctr;
+  memcpy(&ctr, text, CTR_LEN);
+  char from[5] = "";
+  if (sscanf(text + CTR_LEN, "%*c %4s", from) != 1) return;
+  if (!freshCounter(from, ctr)) {
+    Serial.printf("REPLAY %s %lu\n", from, (unsigned long)ctr);
+    return;
+  }
+  // Messages, read receipts and find-mes come from user actions, so they're rare: save the counter right away,
+  // or a replay right after a power cut would get through. Positions and acks wait for the lazy save. That's
+  // safe: after a restart the outbox is empty, so a replayed ack does nothing, and a replayed position is
+  // less than a minute old.
+  if (strchr("MRF", text[CTR_LEN])) saveState();
+  handleRadio(String(text + CTR_LEN));
 }
 
 void printGroup() {
@@ -445,14 +572,13 @@ void failMessage(Pending &p) {
   if (p.n == presetN) presetState = "Niet afgeleverd";
 }
 
-// Switches group. Peers, seen messages and the outbox belong to the old group, so they go.
+// Switches group. Seen messages and the outbox belong to the old group, so they go.
 void useGroup(const uint8_t *gid, const uint8_t *key, bool demo) {
   memcpy(groupId, gid, GID_LEN);
   mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key, 128);
   demoGroup = demo;
   for (auto &p : outbox)
     if (p.active) failMessage(p);
-  memset(peers, 0, sizeof(peers));
   memset(seen, 0, sizeof(seen));
 }
 
@@ -468,7 +594,19 @@ void handleSerial(const String &line) {
   if (line == "INFO") {
     Serial.printf("ID %s\n", myId);
     printGroup();
+    printLast();
+  } else if (line == "SNIFF on" || line == "SNIFF off") {
+    sniff = line == "SNIFF on";
+  } else if (line.startsWith("RAWTX ")) {
+    uint8_t frame[256];
+    size_t len = (line.length() - 6) / 2;
+    if (len == 0 || len > sizeof(frame) || !fromHex(line.c_str() + 6, frame, len)) {
+      Serial.printf("ERR bad frame\n");
+      return;
+    }
+    sendFrame(frame, len);
   } else if (line.startsWith("GROUP ")) {
+    saveState();  // the old group's replay table, before it is swapped out
     // Stored as 4 ID bytes then 16 key bytes, so the group survives a restart.
     char idHex[9], keyHex[33];
     uint8_t group[GID_LEN + 16];
@@ -484,6 +622,7 @@ void handleSerial(const String &line) {
       Serial.printf("ERR bad group\n");
       return;
     }
+    forgetState();
     printGroup();
     drawScreen();
   } else if (sscanf(line.c_str(), "SEND %u %n", &n, &textAt) == 1 && textAt > 0) {
@@ -564,6 +703,9 @@ void setup() {
   else
     useGroup(DEMO_GID, DEMO_KEY, true);
   printGroup();
+  restoreState();
+  printLast();
+  txCtr = txCtrEnd = prefs.getUInt("ctr", 0);  // the first transmit reserves the next block
 
   radio.setDio1Action(onDio1);
   radio.startReceive();
@@ -626,8 +768,9 @@ void serviceLocation() {
     if (!p.used) continue;
     double dist = own ? TinyGPSPlus::distanceBetween(lat, lon, p.lat, p.lon) : -1;
     double bearing = own ? TinyGPSPlus::courseTo(lat, lon, p.lat, p.lon) : -1;
-    Serial.printf("PEER %s %.6f %.6f %lu %.0f %.0f %.0f %.1f\n", p.id, p.lat, p.lon, (millis() - p.at) / 1000, dist,
-                  bearing, p.rssi, p.snr);
+    long age = p.restored ? -1 : (millis() - p.at) / 1000;
+    Serial.printf("PEER %s %.6f %.6f %ld %.0f %.0f %.0f %.1f\n", p.id, p.lat, p.lon, age, dist, bearing, p.rssi,
+                  p.snr);
   }
   if (!flashing) drawScreen();
 }
@@ -639,7 +782,7 @@ void loop() {
       serialLine.trim();
       handleSerial(serialLine);
       serialLine = "";
-    } else if (serialLine.length() < MAX_TEXT + 32) {
+    } else if (serialLine.length() < 6 + 2 * 255) {  // room for RAWTX of a whole frame
       serialLine += c;
     }
   }
@@ -656,6 +799,7 @@ void loop() {
 
   serviceLocation();
   serviceOutbox();
+  if ((peersDirty || sendersDirty) && millis() - savedAt >= SAVE_EVERY_MS) saveState();
 }
 
 void serviceOutbox() {

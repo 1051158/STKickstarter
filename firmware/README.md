@@ -51,7 +51,7 @@ Under each message you'll see the signal. RSSI is how loud the signal arrived, i
 
 The board starts on the locate screen. A short press on the USER button goes to the next screen: locate, chat, then one screen per preset message, then back to locate. An incoming message switches to the chat screen by itself.
 
-The locate screen shows the other board's ID, the distance, the compass direction (for example `40 NO`) and how many seconds ago its position came in. The bottom line shows the GPS state: `GPS sat 9` means a fix with 9 satellites, `GPS zoekt 3` means it's still searching and sees 3. GPS needs a view of the sky. Indoors it often finds satellites but no fix, and the first fix outside can take a minute or two.
+The locate screen shows the other board's ID, the distance, the compass direction (for example `40 NO`) and how many seconds ago its position came in. After a restart it shows the friend's last saved position with `voor herstart` in red, because the board has no clock to tell how old it is. The next position from the friend replaces it. The bottom line shows the GPS state: `GPS sat 9` means a fix with 9 satellites, `GPS zoekt 3` means it's still searching and sees 3. GPS needs a view of the sky. Indoors it often finds satellites but no fix, and the first fix outside can take a minute or two.
 
 The board has no compass, so it can't tell which way you're holding it. The arrow therefore works in two ways:
 
@@ -62,7 +62,20 @@ The Mac app shows the same under each board's header: the friend's distance and 
 
 Closer than 15 metres the screen shows `Dichtbij` instead of an arrow, because GPS is only accurate to a few metres. On the locate or chat screen, hold the USER button for a second to make the other board flash yellow for 10 seconds, so you can spot your friend.
 
-The chat screen shows the board's ID and group (for example `ID 0E58  Groep 1A2B3C4D`, or `Groep demo`), message counts, the last signal and the last message it received.
+The chat screen shows the board's ID and group (for example `ID 0E58  Groep 1A2B3C4D`, or `Groep demo`), message counts, the last signal and the last message it received. The last message stays after a restart.
+
+## Saved data
+
+A board keeps its data when the power goes. It saves in flash (NVS, the same place as the group):
+
+- the group,
+- the other boards' last positions and signal,
+- the last message it received,
+- its own frame counter and the highest counter it heard from each other board (see [Replays](#replays)).
+
+The last message is saved when it arrives. Positions are saved right away when a new board shows up, otherwise at most once a minute, because flash wears out after about 100,000 erases. In normal use that is about 120 writes an hour, mostly positions. Changing group wipes the positions and the last message. The replay table is kept per group, so rejoining an old group brings its counters back and its old packets stay out.
+
+To see it work on two boards, run `chat/.venv/bin/python demo/saved.py` (close the Mac app first). It cuts the power of each board in turn through the USB reset line and checks what comes back.
 
 ## Preset messages
 
@@ -85,7 +98,7 @@ A board starts in a built-in demo group (`DE300001`), with the ID and key fixed 
 - `GROUP <id> <key>` joins a group: the ID as 8 hex characters, the key as 32. The board stores it, so it stays after a restart.
 - `GROUP demo` goes back to the demo group.
 
-The board answers `GROUP <id>`, also at start and after `INFO`. It never prints the key. Changing group forgets the other boards' positions and fails any message still waiting to go out. Give both boards the same ID and key, for example with a random group:
+The board answers `GROUP <id>`, also at start and after `INFO`. It never prints the key. Changing group forgets the other boards' positions and the last message, and fails any message still waiting to go out. Give both boards the same ID and key, for example with a random group:
 
 ```sh
 python3 -c "import os; print('GROUP', os.urandom(4).hex().upper(), os.urandom(16).hex())"
@@ -95,7 +108,14 @@ To see it work on two boards, run `chat/.venv/bin/python demo/groups.py` with bo
 
 A message counts as delivered when the first board in the group confirms it. In a group of more than two, the other members' confirmations come later.
 
-The encryption doesn't stop replays yet. Someone in range can record a packet and send it again later, and the boards accept it: an old position, a find-me, or a message once its number has dropped out of the 30-second duplicate window.
+### Replays
+
+Someone in range can record a packet and send it again later. The boards drop these: every packet carries a frame counter inside the encryption, and a board drops a packet whose counter isn't higher than the last one it heard from that sender. It prints `REPLAY <from> <counter>`.
+
+- The sender saves its counter in blocks of 256, so it writes flash about once every 256 packets (roughly once an hour with positions every 15 seconds). After a restart it carries on from the next block, so it never reuses a counter.
+- The receiver saves the highest counter per sender right away for messages, read receipts and find-mes, and at most once a minute for positions and confirmations. A replay of those right after a power cut does nothing harmful: the outbox is empty after a restart, so an old confirmation matches nothing, and an old position is less than a minute old.
+- A board remembers 16 senders. Groups of more than 16 boards aren't covered yet: the sender heard longest ago drops out of the table, and its old packets get through again.
+- If a board's flash is erased, its counter starts again at 0 and the others drop its packets until they move to a group they haven't used before.
 
 ## Radio settings
 
@@ -128,7 +148,7 @@ Each board takes a 4-character ID from its chip's MAC address. The Mac app and t
 | Mac | `FINDME` | Make the other board flash |
 | Mac | `SETPOS <lat> <lon>` or `SETPOS off` | Set or clear a test position |
 | Board | `GPS <fix> <sats> <lat> <lon> <kmh> <course> <hdop>` | Own position every 2 seconds. Fix is 0 (none), 1 (GPS) or 2 (test position) |
-| Board | `PEER <id> <lat> <lon> <age_s> <dist_m> <bearing> <rssi> <snr>` | The other board's position every 2 seconds. Distance and bearing are -1 without an own position |
+| Board | `PEER <id> <lat> <lon> <age_s> <dist_m> <bearing> <rssi> <snr>` | The other board's position every 2 seconds. Distance and bearing are -1 without an own position. Age is -1 for a position saved before a restart |
 | Board | `FINDME <from>` | The other board asked to be found, this board flashes |
 | Board | `FINDSENT` | This board sent a find-me request |
 | Mac | `GROUP <id> <key>` or `GROUP demo` | Join a group (8 and 32 hex characters) or go back to the demo group |
@@ -136,21 +156,25 @@ Each board takes a 4-character ID from its chip's MAC address. The Mac app and t
 | Board | `FOREIGN <id> <rssi> <hex>` | A packet from group `<id>` was dropped. Shows its first 24 bytes |
 | Board | `BADTAG <rssi>` | A packet with our group ID but the wrong key, or damaged, was dropped |
 | Board | `ERR bad group` | The `GROUP` command wasn't 8 and 32 hex characters, or `demo` |
+| Board | `LAST <from> <text>` | The last message this board received, at start and after `INFO`, also after a restart |
+| Board | `REPLAY <from> <counter>` | A packet whose frame counter wasn't new was dropped |
+| Mac | `SNIFF on` or `SNIFF off` | Test tool: print every received packet as `RAW <hex>`, before any check |
+| Mac | `RAWTX <hex>` | Test tool: send these bytes over the radio as they are. `ERR bad frame` if they aren't hex |
 
 Over the radio a board sends `M <from> <n> <text>` for a message. The receiver answers with `A <receiver> <from> <n>` to confirm and later `R <reader> <from> <n>` for read. A sender keeps one message in flight at a time and retries it until it gets the confirmation, so messages arrive in order. The receiver drops retries it already showed.
 
 A board with a position sends `P <from> <lat> <lon>` every 15 to 18 seconds, about 110 ms on air, and `F <from>` for find-me. These aren't confirmed: a lost position is replaced by the next one.
 
-Each of these text packets goes over the radio encrypted with AES-128-GCM:
+Each of these text packets goes over the radio behind a 4-byte frame counter (little-endian), encrypted with AES-128-GCM:
 
 | Bytes | Field |
 |---|---|
 | 4 | Group ID, not encrypted, so other groups can drop the packet straight away. It is checked by the tag |
 | 12 | Nonce, random for every packet |
-| as long as the text | The encrypted text packet |
+| 4 + as long as the text | The encrypted frame counter and text packet |
 | 16 | Tag, which proves the packet came from someone with the group key and wasn't changed |
 
-That adds 32 bytes, about 46 ms on air at SF7, to every packet. A board drops packets shorter than 32 bytes, packets for another group (`FOREIGN`) and packets whose tag doesn't match (`BADTAG`).
+That adds 36 bytes, about 52 ms on air at SF7, to every packet. A board drops packets shorter than 36 bytes, packets for another group (`FOREIGN`), packets whose tag doesn't match (`BADTAG`) and replays (`REPLAY`).
 
 The GPS chip (UC6580) sends its data over a serial line on GPIO 33 and 34. The firmware reads it with [TinyGPSPlus](https://github.com/mikalhart/TinyGPSPlus), which also works out distance and bearing.
 
