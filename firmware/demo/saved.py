@@ -218,6 +218,13 @@ try:
     msg, result, _ = send(a, b, n, "weer terug")
     check("e. B accepts A's next message: A's counter carried on", msg == "weer terug" and result == "DELIVERED",
           f"B got {msg!r}, A says {result}")
+
+    say(f"--- e. B leaves for another group and comes back to {gid}, A sends the first recorded frame again")
+    other_gid, other_key = new_group()
+    back = b.join(other_gid, other_key), b.join(gid, key)
+    rep, shown = replay(a, b, frame)
+    check("e. B still drops the replay after rejoining the group", back == (other_gid, gid) and bool(rep) and not shown,
+          rep.group(0) if rep else "no REPLAY line")
 finally:
     say("--- f. clean up: no test position, no sniffing, both boards back on the demo group")
     for board in (a, b):

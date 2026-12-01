@@ -73,7 +73,7 @@ A board keeps its data when the power goes. It saves in flash (NVS, the same pla
 - the last message it received,
 - its own frame counter and the highest counter it heard from each other board (see [Replays](#replays)).
 
-The last message is saved when it arrives. Positions are saved right away when a new board shows up, otherwise at most once a minute, because flash wears out after about 100,000 erases. In normal use that is about 120 writes an hour, mostly positions. Changing group wipes all of it except the frame counter.
+The last message is saved when it arrives. Positions are saved right away when a new board shows up, otherwise at most once a minute, because flash wears out after about 100,000 erases. In normal use that is about 120 writes an hour, mostly positions. Changing group wipes the positions and the last message. The replay table is kept per group, so rejoining an old group brings its counters back and its old packets stay out.
 
 To see it work on two boards, run `chat/.venv/bin/python demo/saved.py` (close the Mac app first). It cuts the power of each board in turn through the USB reset line and checks what comes back.
 
@@ -98,7 +98,7 @@ A board starts in a built-in demo group (`DE300001`), with the ID and key fixed 
 - `GROUP <id> <key>` joins a group: the ID as 8 hex characters, the key as 32. The board stores it, so it stays after a restart.
 - `GROUP demo` goes back to the demo group.
 
-The board answers `GROUP <id>`, also at start and after `INFO`. It never prints the key. Changing group forgets the other boards' positions, the last message and the replay table, and fails any message still waiting to go out. Give both boards the same ID and key, for example with a random group:
+The board answers `GROUP <id>`, also at start and after `INFO`. It never prints the key. Changing group forgets the other boards' positions and the last message, and fails any message still waiting to go out. Give both boards the same ID and key, for example with a random group:
 
 ```sh
 python3 -c "import os; print('GROUP', os.urandom(4).hex().upper(), os.urandom(16).hex())"
@@ -115,7 +115,7 @@ Someone in range can record a packet and send it again later. The boards drop th
 - The sender saves its counter in blocks of 256, so it writes flash about once every 256 packets (roughly once an hour with positions every 15 seconds). After a restart it carries on from the next block, so it never reuses a counter.
 - The receiver saves the highest counter per sender right away for messages, read receipts and find-mes, and at most once a minute for positions and confirmations. A replay of those right after a power cut does nothing harmful: the outbox is empty after a restart, so an old confirmation matches nothing, and an old position is less than a minute old.
 - A board remembers 16 senders. Groups of more than 16 boards aren't covered yet: the sender heard longest ago drops out of the table, and its old packets get through again.
-- If a board's flash is erased, its counter starts again at 0 and the others drop its packets until they change group.
+- If a board's flash is erased, its counter starts again at 0 and the others drop its packets until they move to a group they haven't used before.
 
 ## Radio settings
 

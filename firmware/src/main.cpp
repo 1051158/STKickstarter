@@ -365,10 +365,23 @@ void transmit(const String &packet) {
   sendFrame(frame, len + OVERHEAD);
 }
 
-// Saved data: the replay table, the peers and the last message. Restored at boot, wiped on a group change.
+// The replay table is saved per group: rejoining a group brings its counters back, so its old packets stay out.
+const char *sendersKey() {
+  static char key[10];
+  snprintf(key, sizeof(key), "s%02x%02x%02x%02x", groupId[0], groupId[1], groupId[2], groupId[3]);
+  return key;
+}
+
+void loadSenders() {
+  memset(senders, 0, sizeof(senders));
+  if (prefs.getBytesLength(sendersKey()) == sizeof(senders)) prefs.getBytes(sendersKey(), senders, sizeof(senders));
+  for (auto &s : senders) s.at = 0;  // millis from before the restart mean nothing now
+}
+
+// Saved data: the replay table, the peers and the last message. Restored at boot.
 void saveState() {
   if (peersDirty) prefs.putBytes("peers", peers, sizeof(peers));
-  if (sendersDirty) prefs.putBytes("senders", senders, sizeof(senders));
+  if (sendersDirty) prefs.putBytes(sendersKey(), senders, sizeof(senders));
   peersDirty = sendersDirty = false;
   savedAt = millis();
 }
@@ -379,8 +392,7 @@ void restoreState() {
     p.restored = p.used;
     p.at = 0;  // millis from before the restart mean nothing now
   }
-  if (prefs.getBytesLength("senders") == sizeof(senders)) prefs.getBytes("senders", senders, sizeof(senders));
-  for (auto &s : senders) s.at = 0;
+  loadSenders();
   String last = prefs.getString("last");
   int space = last.indexOf(' ');
   if (space == 4) {
@@ -389,15 +401,15 @@ void restoreState() {
   }
 }
 
+// On a group change: the peers and last message go, the replay table becomes the new group's.
 void forgetState() {
   memset(peers, 0, sizeof(peers));
-  memset(senders, 0, sizeof(senders));
   strcpy(lastFrom, "-");
   lastText = "";
-  peersDirty = sendersDirty = false;
+  peersDirty = false;
   prefs.remove("peers");
-  prefs.remove("senders");
   prefs.remove("last");
+  loadSenders();
 }
 
 // True if the counter is newer than the last one from this sender. A new sender is saved right away.
@@ -594,6 +606,7 @@ void handleSerial(const String &line) {
     }
     sendFrame(frame, len);
   } else if (line.startsWith("GROUP ")) {
+    saveState();  // the old group's replay table, before it is swapped out
     // Stored as 4 ID bytes then 16 key bytes, so the group survives a restart.
     char idHex[9], keyHex[33];
     uint8_t group[GID_LEN + 16];
@@ -609,7 +622,7 @@ void handleSerial(const String &line) {
       Serial.printf("ERR bad group\n");
       return;
     }
-    forgetState();  // the peers, replay table and last message belong to the old group
+    forgetState();
     printGroup();
     drawScreen();
   } else if (sscanf(line.c_str(), "SEND %u %n", &n, &textAt) == 1 && textAt > 0) {
