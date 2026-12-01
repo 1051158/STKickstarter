@@ -719,10 +719,14 @@ struct SetupCallbacks : NimBLEServerCallbacks, NimBLECharacteristicCallbacks {
     if (wrote) bleEvent(EV_CLOSE);
   }
 
-  // Name and friends are only written in this task, so reading them here needs no lock.
+  // Name and friends are only written in this task, so reading them here needs no lock. Like writes, they wait for
+  // the code: before that a read returns nothing.
   void onRead(NimBLECharacteristic *c, NimBLEConnInfo &info) override {
+    bool mine = info.getConnHandle() == unlockedConn;
     if (c == unlockChr) {
-      c->setValue((uint8_t)(info.getConnHandle() == unlockedConn));
+      c->setValue((uint8_t)mine);
+    } else if (!mine) {
+      c->setValue("");
     } else if (c == nameChr) {
       c->setValue(myName);
     } else if (c == friendsChr) {
