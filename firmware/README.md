@@ -2,7 +2,7 @@
 
 Firmware for the Heltec Wireless Tracker (V1.1 and V1.2, 863-928 MHz). Two boards send chat messages to each other over LoRa, with no Wi-Fi, Bluetooth or internet. A small Mac app in [`chat/`](chat/) shows one chat per board, with sent, delivered and read ticks. Each board also shares its GPS position, and its screen shows how far away the other board is and an arrow pointing to it.
 
-This is the first step for [#3](https://github.com/1051158/STKickstarter/issues/3) (offline messaging), [#5](https://github.com/1051158/STKickstarter/issues/5) (friends' locations) and [#6](https://github.com/1051158/STKickstarter/issues/6) (pointing to a friend). It handles two boards and doesn't route messages through other boards yet.
+This is the first step for [#3](https://github.com/1051158/STKickstarter/issues/3) (offline messaging), [#5](https://github.com/1051158/STKickstarter/issues/5) (friends' locations) and [#6](https://github.com/1051158/STKickstarter/issues/6) (pointing to a friend). It handles two boards and doesn't route messages through other boards yet. Boards only talk within their own closed group, see [Groups](#groups).
 
 ## What you need
 
@@ -62,7 +62,7 @@ The Mac app shows the same under each board's header: the friend's distance and 
 
 Closer than 15 metres the screen shows `Dichtbij` instead of an arrow, because GPS is only accurate to a few metres. On the locate or chat screen, hold the USER button for a second to make the other board flash yellow for 10 seconds, so you can spot your friend.
 
-The chat screen shows the board's ID, message counts, the last signal and the last message it received.
+The chat screen shows the board's ID and group (for example `ID 0E58  Groep 1A2B3C4D`, or `Groep demo`), message counts, the last signal and the last message it received.
 
 ## Preset messages
 
@@ -76,6 +76,27 @@ Without GPS you can still test on a desk: type `SETPOS <lat> <lon>` in a serial 
 
 A tilt-compensated compass (#26) makes the arrow work standing still, without holding the board north.
 
+## Groups
+
+A board only hears boards in its own group. A group is a 4-byte group ID and a 16-byte AES-128 key. Every radio packet is encrypted with the group key, so a board in another group, or a LoRa receiver nearby, sees only the group ID and random-looking bytes.
+
+A board starts in a built-in demo group (`DE300001`), with the ID and key fixed in `src/main.cpp`. Setting up a group over Bluetooth from the phone ([#7](https://github.com/1051158/STKickstarter/issues/7)) will replace it. Until then, set a group over serial:
+
+- `GROUP <id> <key>` joins a group: the ID as 8 hex characters, the key as 32. The board stores it, so it stays after a restart.
+- `GROUP demo` goes back to the demo group.
+
+The board answers `GROUP <id>`, also at start and after `INFO`. It never prints the key. Changing group forgets the other boards' positions and fails any message still waiting to go out. Give both boards the same ID and key, for example with a random group:
+
+```sh
+python3 -c "import os; print('GROUP', os.urandom(4).hex().upper(), os.urandom(16).hex())"
+```
+
+To see it work on two boards, run `chat/.venv/bin/python demo/groups.py` with both plugged in (pass the two ports if they differ from the default). It checks that a message gets through within one group, that a board in another group or with a wrong key gets nothing, and puts both boards back on the demo group at the end. Close the Mac app first, because only one program can hold a port.
+
+A message counts as delivered when the first board in the group confirms it. In a group of more than two, the other members' confirmations come later.
+
+The encryption doesn't stop replays yet. Someone in range can record a packet and send it again later, and the boards accept it: an old position, a find-me, or a message once its number has dropped out of the 30-second duplicate window.
+
 ## Radio settings
 
 | Setting | Value |
@@ -85,7 +106,7 @@ A tilt-compensated compass (#26) makes the arrow work standing still, without ho
 | Sync word | 0x12 (private, so LoRaWAN gateways ignore it) |
 | Transmit power | 2 dBm |
 
-The transmit power is low on purpose because the boards sit close together. Raise `TX_DBM` in `src/main.cpp` for range tests. The chip goes up to 22 dBm, and this sub-band allows up to 27 dBm ERP in the Netherlands. A 180-character message is on air for about 0.3 seconds, so normal chatting stays far below the 10% duty cycle.
+The transmit power is low on purpose because the boards sit close together. Raise `TX_DBM` in `src/main.cpp` for range tests. The chip goes up to 22 dBm, and this sub-band allows up to 27 dBm ERP in the Netherlands. A 180-character message is on air for about 0.36 seconds, so normal chatting stays far below the 10% duty cycle.
 
 ## How it works
 
@@ -110,10 +131,26 @@ Each board takes a 4-character ID from its chip's MAC address. The Mac app and t
 | Board | `PEER <id> <lat> <lon> <age_s> <dist_m> <bearing> <rssi> <snr>` | The other board's position every 2 seconds. Distance and bearing are -1 without an own position |
 | Board | `FINDME <from>` | The other board asked to be found, this board flashes |
 | Board | `FINDSENT` | This board sent a find-me request |
+| Mac | `GROUP <id> <key>` or `GROUP demo` | Join a group (8 and 32 hex characters) or go back to the demo group |
+| Board | `GROUP <id>` | The group this board is in, at start, after `INFO` and after a change |
+| Board | `FOREIGN <id> <rssi> <hex>` | A packet from group `<id>` was dropped. Shows its first 24 bytes |
+| Board | `BADTAG <rssi>` | A packet with our group ID but the wrong key, or damaged, was dropped |
+| Board | `ERR bad group` | The `GROUP` command wasn't 8 and 32 hex characters, or `demo` |
 
 Over the radio a board sends `M <from> <n> <text>` for a message. The receiver answers with `A <receiver> <from> <n>` to confirm and later `R <reader> <from> <n>` for read. A sender keeps one message in flight at a time and retries it until it gets the confirmation, so messages arrive in order. The receiver drops retries it already showed.
 
-A board with a position sends `P <from> <lat> <lon>` every 15 to 18 seconds, about 40 ms on air, and `F <from>` for find-me. These aren't confirmed: a lost position is replaced by the next one.
+A board with a position sends `P <from> <lat> <lon>` every 15 to 18 seconds, about 110 ms on air, and `F <from>` for find-me. These aren't confirmed: a lost position is replaced by the next one.
+
+Each of these text packets goes over the radio encrypted with AES-128-GCM:
+
+| Bytes | Field |
+|---|---|
+| 4 | Group ID, not encrypted, so other groups can drop the packet straight away. It is checked by the tag |
+| 12 | Nonce, random for every packet |
+| as long as the text | The encrypted text packet |
+| 16 | Tag, which proves the packet came from someone with the group key and wasn't changed |
+
+That adds 32 bytes, about 46 ms on air at SF7, to every packet. A board drops packets shorter than 32 bytes, packets for another group (`FOREIGN`) and packets whose tag doesn't match (`BADTAG`).
 
 The GPS chip (UC6580) sends its data over a serial line on GPIO 33 and 34. The firmware reads it with [TinyGPSPlus](https://github.com/mikalhart/TinyGPSPlus), which also works out distance and bearing.
 
