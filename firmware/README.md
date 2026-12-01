@@ -1,6 +1,6 @@
 # Firmware
 
-Firmware for the Heltec Wireless Tracker (V1.1 and V1.2, 863-928 MHz). Two boards send chat messages to each other over LoRa, with no Wi-Fi, Bluetooth or internet. A small Mac app in [`chat/`](chat/) shows one chat per board, with sent, delivered and read ticks. Each board also shares its GPS position, and its screen shows how far away the other board is and an arrow pointing to it.
+Firmware for the Heltec Wireless Tracker (V1.1 and V1.2, 863-928 MHz). Two boards send chat messages to each other over LoRa, with no Wi-Fi or internet. Bluetooth is only used to set a board up, see [Setup over Bluetooth](#setup-over-bluetooth). A small Mac app in [`chat/`](chat/) shows one chat per board, with sent, delivered and read ticks. Each board also shares its GPS position, and its screen shows how far away the other board is and an arrow pointing to it.
 
 This is the first step for [#3](https://github.com/1051158/STKickstarter/issues/3) (offline messaging), [#5](https://github.com/1051158/STKickstarter/issues/5) (friends' locations) and [#6](https://github.com/1051158/STKickstarter/issues/6) (pointing to a friend). It handles two boards and doesn't route messages through other boards yet. Boards only talk within their own closed group, see [Groups](#groups).
 
@@ -51,7 +51,7 @@ Under each message you'll see the signal. RSSI is how loud the signal arrived, i
 
 The board starts on the locate screen. A short press on the USER button goes to the next screen: locate, chat, then one screen per preset message, then back to locate. An incoming message switches to the chat screen by itself.
 
-The locate screen shows the other board's ID, the distance, the compass direction (for example `40 NO`) and how many seconds ago its position came in. After a restart it shows the friend's last saved position with `voor herstart` in red, because the board has no clock to tell how old it is. The next position from the friend replaces it. The bottom line shows the GPS state: `GPS sat 9` means a fix with 9 satellites, `GPS zoekt 3` means it's still searching and sees 3. GPS needs a view of the sky. Indoors it often finds satellites but no fix, and the first fix outside can take a minute or two.
+The locate screen shows the other board's name if it is one of your friends (see [Setup over Bluetooth](#setup-over-bluetooth)), otherwise its ID, then the distance, the compass direction (for example `40 NO`) and how many seconds ago its position came in. After a restart it shows the friend's last saved position with `voor herstart` in red, because the board has no clock to tell how old it is. The next position from the friend replaces it. The bottom line shows the GPS state: `GPS sat 9` means a fix with 9 satellites, `GPS zoekt 3` means it's still searching and sees 3. GPS needs a view of the sky. Indoors it often finds satellites but no fix, and the first fix outside can take a minute or two.
 
 The board has no compass, so it can't tell which way you're holding it. The arrow therefore works in two ways:
 
@@ -62,13 +62,14 @@ The Mac app shows the same under each board's header: the friend's distance and 
 
 Closer than 15 metres the screen shows `Dichtbij` instead of an arrow, because GPS is only accurate to a few metres. On the locate or chat screen, hold the USER button for a second to make the other board flash yellow for 10 seconds, so you can spot your friend.
 
-The chat screen shows the board's ID and group (for example `ID 0E58  Groep 1A2B3C4D`, or `Groep demo`), message counts, the last signal and the last message it received. The last message stays after a restart.
+The chat screen shows the board's name and ID (for example `Anna  ID 0E58`), its group (`Groep 1A2B3C4D`, or `Groep demo, stel groep in`), message counts, the last signal and the last message it received, with the sender's name if it is a friend. The last message stays after a restart.
 
 ## Saved data
 
 A board keeps its data when the power goes. It saves in flash (NVS, the same place as the group):
 
 - the group,
+- the board's name and its friends,
 - the other boards' last positions and signal,
 - the last message it received,
 - its own frame counter and the highest counter it heard from each other board (see [Replays](#replays)).
@@ -93,7 +94,7 @@ A tilt-compensated compass (#26) makes the arrow work standing still, without ho
 
 A board only hears boards in its own group. A group is a 4-byte group ID and a 16-byte AES-128 key. Every radio packet is encrypted with the group key, so a board in another group, or a LoRa receiver nearby, sees only the group ID and random-looking bytes.
 
-A board starts in a built-in demo group (`DE300001`), with the ID and key fixed in `src/main.cpp`. Setting up a group over Bluetooth from the phone ([#7](https://github.com/1051158/STKickstarter/issues/7)) will replace it. Until then, set a group over serial:
+A board starts in a built-in demo group (`DE300001`), with the ID and key fixed in `src/main.cpp`. That key is public, so on the demo group a board sends no real GPS positions: anyone could read them. Test positions from `SETPOS` still go out, and the locate screen shows `Stel groep in` as a hint. Set a group over Bluetooth (see [Setup over Bluetooth](#setup-over-bluetooth)) or over serial:
 
 - `GROUP <id> <key>` joins a group: the ID as 8 hex characters, the key as 32. The board stores it, so it stays after a restart.
 - `GROUP demo` goes back to the demo group.
@@ -116,6 +117,43 @@ Someone in range can record a packet and send it again later. The boards drop th
 - The receiver saves the highest counter per sender right away for messages, read receipts and find-mes, and at most once a minute for positions and confirmations. A replay of those right after a power cut does nothing harmful: the outbox is empty after a restart, so an old confirmation matches nothing, and an old position is less than a minute old.
 - A board remembers 16 senders. Groups of more than 16 boards aren't covered yet: the sender heard longest ago drops out of the table, and its old packets get through again.
 - If a board's flash is erased, its counter starts again at 0 and the others drop its packets until they move to a group they haven't used before.
+
+## Setup over Bluetooth
+
+A phone or laptop can give a board its group, its own name and the names of its friends over Bluetooth LE ([#7](https://github.com/1051158/STKickstarter/issues/7)). Setup is off by default, so the board doesn't advertise.
+
+To open the setup window, hold the USER button for 3 seconds, or send `SETUP on` over serial. The board then advertises as `Buddy-<ID>` (for example `Buddy-0E58`) for 2 minutes and shows a random 6-digit code on its screen. Over serial it prints `SETUP open`, but not the code. The client connects and writes that code to the unlock characteristic. Before that, the board ignores every write and prints `SETUP locked`. Only the connection that wrote the code may write, so a second client that connected earlier gets nothing. After three wrong codes the window closes.
+
+The window closes, and the board prints `SETUP closed`, when:
+
+- the client disconnects after a write was accepted,
+- the 2 minutes are up,
+- a client wrote three wrong codes,
+- `SETUP off` comes in over serial.
+
+Sending `SETUP on` while the window is open keeps the same code and gives it another 2 minutes. Each new window gets a new code.
+
+All characteristics need an encrypted link. The client pairs with LE Secure Connections using Just Works, so there is nothing to type for the pairing itself, and the board stores the bond.
+
+| Characteristic | UUID | Access | Format |
+|---|---|---|---|
+| Service | `424f0001-ceeb-4013-a183-aeb2de5dbed2` | | |
+| Unlock | `424f0002-ceeb-4013-a183-aeb2de5dbed2` | read, write | Write the 6 digits from the screen as ASCII, for example `042917`. Reads 1 when unlocked, 0 when not |
+| Group | `424f0003-ceeb-4013-a183-aeb2de5dbed2` | write only | 20 bytes: the 4-byte group ID, then the 16-byte AES key. The demo group's own ID and key go back to the demo group |
+| Name | `424f0004-ceeb-4013-a183-aeb2de5dbed2` | read, write | The board's own name, 0 to 12 printable ASCII characters. Empty clears it |
+| Friends | `424f0005-ceeb-4013-a183-aeb2de5dbed2` | read, write | Up to 8 lines joined by a newline, each a board ID (4 hex characters), a space and a name of 1 to 12 printable ASCII characters, for example `A740 Bram`. Empty clears the list |
+
+A group write works exactly like the serial `GROUP` command, through the same function: it is stored, the board forgets the other boards' positions and the last message, and it prints `GROUP <id>`. The key can't be read back over Bluetooth and never appears on serial. A write with the wrong length or with characters outside printable ASCII is ignored, and the board prints `SETUP bad value`. Name and friends are saved in flash right away and printed as `NAME <name>` and `FRIEND <id> <name>` lines, also after `INFO`. Radio packets and the other serial lines keep using board IDs.
+
+For automated tests, `SETUP code` prints `SETUP code <6 digits>` while the window is open. Anyone with the serial port has the board in their hands anyway, so this gives nothing away that the screen doesn't.
+
+To see it work on two boards, run `chat/.venv/bin/python demo/setup.py` from Terminal.app or iTerm, with both boards plugged in and the Mac app closed. First install its Bluetooth library with `chat/.venv/bin/pip install bleak`, and allow the terminal app under System Settings > Privacy & Security > Bluetooth. Without that permission macOS stops Python as soon as it touches Bluetooth. The demo checks that a closed board doesn't advertise, that a wrong code is refused, sets up both boards with a new random group, a name and each other as friend, checks that the group can't be read, restarts both boards, sends a message in the new group and cleans up back to the demo group with no name or friends.
+
+What this doesn't cover:
+
+- Just Works pairing has no protection against a man in the middle. Someone within Bluetooth range during the 2-minute window could sit between the phone and the board. The code on the screen keeps out clients that can't see the board, but it doesn't protect the link itself.
+- iPhone browsers have no Web Bluetooth, so a web page can't do the setup on an iPhone. That needs an app.
+- The client chooses the group key. Making and sharing a key between friends' phones is up to the app.
 
 ## Radio settings
 
@@ -160,6 +198,13 @@ Each board takes a 4-character ID from its chip's MAC address. The Mac app and t
 | Board | `REPLAY <from> <counter>` | A packet whose frame counter wasn't new was dropped |
 | Mac | `SNIFF on` or `SNIFF off` | Test tool: print every received packet as `RAW <hex>`, before any check |
 | Mac | `RAWTX <hex>` | Test tool: send these bytes over the radio as they are. `ERR bad frame` if they aren't hex |
+| Mac | `SETUP on` or `SETUP off` | Open or close the setup window |
+| Mac | `SETUP code` | Test tool: print the setup code. `ERR setup closed` when there is no window |
+| Board | `SETUP open` or `SETUP closed` | The setup window opened or closed |
+| Board | `SETUP code <code>` | The setup code, only after `SETUP code` |
+| Board | `SETUP unlocked`, `SETUP wrong code`, `SETUP locked`, `SETUP bad value` | The client wrote the right code, a wrong code, a value before unlocking, or a value in the wrong format |
+| Board | `NAME <name>` | The board's own name, at start, after `INFO` and after a change. Not printed without a name |
+| Board | `FRIEND <id> <name>` | One line per friend, at start, after `INFO` and after a change |
 
 Over the radio a board sends `M <from> <n> <text>` for a message. The receiver answers with `A <receiver> <from> <n>` to confirm and later `R <reader> <from> <n>` for read. A sender keeps one message in flight at a time and retries it until it gets the confirmation, so messages arrive in order. The receiver drops retries it already showed.
 
