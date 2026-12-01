@@ -3,16 +3,20 @@
 // Each board shares its GNSS position; the screen shows distance and an arrow to the other board.
 // Pins from Meshtastic variants/esp32s3/heltec_wireless_tracker/variant.h.
 //
-// Serial, host to board:  INFO | SEND <n> <text> | READ <from> <n>
+// Serial, host to board:  INFO | SEND <n> <text> | READ <from> <n> | GROUP <id hex8> <key hex32> | GROUP demo
 // Serial, board to host:  ID <id> | SENT <n> | DELIVERED <n> <rssi> <snr> | FAILED <n>
 //                         MSG <from> <n> <rssi> <snr> <text> | READ <from> <n> | ERR <text>
 //                         PRESET <n> <text>: the user sent a preset message with the button
+//                         GROUP <id hex8> | FOREIGN <gid hex8> <rssi> <frame hex> | BADTAG <rssi>
 // Location, host to board: FINDME | SETPOS <lat> <lon> | SETPOS off
 // Location, board to host: GPS <fix 0|1|2> <sats> <lat> <lon> <kmh> <course> <hdop>
 //                          PEER <id> <lat> <lon> <age_s> <dist_m> <bearing> <rssi> <snr> | FINDME <from> | FINDSENT
 // Radio packets:          M <from> <n> <text> | A <acker> <origFrom> <n> | R <reader> <origFrom> <n>
 //                         P <from> <lat> <lon> | F <from>
+// Each radio packet travels encrypted for one group: [group ID 4][nonce 12][AES-128-GCM ciphertext][tag 16].
 #include <Arduino.h>
+#include <Preferences.h>
+#include <mbedtls/gcm.h>
 #include <SPI.h>
 #include <RadioLib.h>
 #include <Adafruit_ST7735.h>
@@ -56,7 +60,7 @@
 #define TRIES 4
 #define ACK_WAIT_MS 1500
 
-#define POS_EVERY_MS 15000   // a position packet is ~40 ms on air, so 0.3% duty cycle
+#define POS_EVERY_MS 15000   // a position packet is ~110 ms on air, so 0.7% duty cycle
 #define REPORT_EVERY_MS 2000
 #define PEER_STALE_S 120
 #define NEARBY_M 15          // GNSS error is a few metres: below this an arrow misleads
@@ -65,6 +69,16 @@
 #define LONG_PRESS_MS 800
 #define MAX_PEERS 8
 #define PRESET_N0 100000     // presets sent from the board count from here; the Mac app uses 1-65535
+
+#define GID_LEN 4
+#define NONCE_LEN 12
+#define TAG_LEN 16
+#define OVERHEAD (GID_LEN + NONCE_LEN + TAG_LEN)  // 32 bytes on every radio packet
+
+// Built-in demo group, used until a group is set. BLE setup (#7) will replace it.
+const uint8_t DEMO_GID[GID_LEN] = {0xDE, 0x30, 0x00, 0x01};
+const uint8_t DEMO_KEY[16] = {0x4b, 0x69, 0x63, 0x6b, 0x73, 0x74, 0x61, 0x72,
+                              0x74, 0x65, 0x72, 0x20, 0x64, 0x65, 0x6d, 0x6f};
 
 // Preset messages, picked with the USER button. At most 13 characters, so each fits one line at text size 2.
 const char *PRESETS[] = {"Waar ben je?", "Kom naar mij", "Wacht op mij", "Alles goed", "Bij de bar", "Ga naar huis"};
@@ -76,6 +90,10 @@ SX1262 radio = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY, loraSpi);
 Adafruit_ST7735 tft(&tftSpi, TFT_CS, TFT_DC, TFT_RST);
 HardwareSerial gnssSerial(1);
 TinyGPSPlus gps;
+Preferences prefs;
+mbedtls_gcm_context gcm;
+uint8_t groupId[GID_LEN];
+bool demoGroup = true;
 
 struct Peer {
   bool used;
@@ -283,7 +301,8 @@ void showStats() {
   tft.fillScreen(ST77XX_BLACK);
   tft.setCursor(0, 0);
   tft.setTextColor(ST77XX_YELLOW);
-  tft.printf("LoRa chat  ID %s\n", myId);
+  if (demoGroup) tft.printf("ID %s  Groep demo\n", myId);
+  else tft.printf("ID %s  Groep %02X%02X%02X%02X\n", myId, groupId[0], groupId[1], groupId[2], groupId[3]);
   tft.setTextColor(ST77XX_WHITE);
   tft.printf("Verzonden %lu  Ontv. %lu\n", sentCount, recvCount);
   tft.printf("RSSI %.0f  SNR %.1f\n", lastRssi, lastSnr);
@@ -293,8 +312,20 @@ void showStats() {
   tft.print(lastText.substring(0, 26 * 6));
 }
 
-void transmit(String packet) {
-  int state = radio.transmit(packet);
+// Encrypts the text packet for our group; the group ID goes along unencrypted but authenticated.
+void transmit(const String &packet) {
+  size_t len = packet.length();
+  uint8_t frame[256];
+  if (len > sizeof(frame) - OVERHEAD) {
+    Serial.printf("ERR packet too long\n");
+    return;
+  }
+  memcpy(frame, groupId, GID_LEN);
+  esp_fill_random(frame + GID_LEN, NONCE_LEN);
+  mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, len, frame + GID_LEN, NONCE_LEN, groupId, GID_LEN,
+                            (const uint8_t *)packet.c_str(), frame + GID_LEN + NONCE_LEN, TAG_LEN,
+                            frame + GID_LEN + NONCE_LEN + len);
+  int state = radio.transmit(frame, len + OVERHEAD);
   if (state != RADIOLIB_ERR_NONE) Serial.printf("ERR radio tx %d\n", state);
   rxFlag = false;
   radio.startReceive();
@@ -366,6 +397,65 @@ void handleRadio(const String &pkt) {
   }
 }
 
+void toHex(const uint8_t *b, size_t n, char *out) {
+  for (size_t i = 0; i < n; i++) sprintf(out + 2 * i, "%02X", b[i]);
+  out[2 * n] = 0;
+}
+
+bool fromHex(const char *s, uint8_t *out, size_t n) {
+  if (strlen(s) != 2 * n) return false;
+  for (size_t i = 0; i < 2 * n; i++)
+    if (!isxdigit((uint8_t)s[i])) return false;
+  for (size_t i = 0; i < n; i++) sscanf(s + 2 * i, "%2hhx", &out[i]);
+  return true;
+}
+
+// Drops frames for other groups and frames that fail the tag check, then hands the text packet on.
+void receiveFrame(const uint8_t *frame, size_t len) {
+  if (len < OVERHEAD) return;
+  float rssi = radio.getRSSI();
+  char hex[2 * 24 + 1];
+  if (memcmp(frame, groupId, GID_LEN) != 0) {
+    char gid[2 * GID_LEN + 1];
+    toHex(frame, GID_LEN, gid);
+    toHex(frame, min(len, (size_t)24), hex);
+    Serial.printf("FOREIGN %s %.0f %s\n", gid, rssi, hex);
+    return;
+  }
+  size_t textLen = len - OVERHEAD;
+  char text[256];
+  if (mbedtls_gcm_auth_decrypt(&gcm, textLen, frame + GID_LEN, NONCE_LEN, frame, GID_LEN, frame + len - TAG_LEN,
+                               TAG_LEN, frame + GID_LEN + NONCE_LEN, (uint8_t *)text) != 0) {
+    Serial.printf("BADTAG %.0f\n", rssi);
+    return;
+  }
+  text[textLen] = 0;
+  handleRadio(String(text));
+}
+
+void printGroup() {
+  char gid[2 * GID_LEN + 1];
+  toHex(groupId, GID_LEN, gid);
+  Serial.printf("GROUP %s\n", gid);
+}
+
+void failMessage(Pending &p) {
+  p.active = false;
+  Serial.printf("FAILED %u\n", p.n);
+  if (p.n == presetN) presetState = "Niet afgeleverd";
+}
+
+// Switches group. Peers, seen messages and the outbox belong to the old group, so they go.
+void useGroup(const uint8_t *gid, const uint8_t *key, bool demo) {
+  memcpy(groupId, gid, GID_LEN);
+  mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key, 128);
+  demoGroup = demo;
+  for (auto &p : outbox)
+    if (p.active) failMessage(p);
+  memset(peers, 0, sizeof(peers));
+  memset(seen, 0, sizeof(seen));
+}
+
 void sendFindMe() {
   transmit("F " + String(myId));
   Serial.printf("FINDSENT\n");
@@ -377,6 +467,25 @@ void handleSerial(const String &line) {
   int textAt = 0;
   if (line == "INFO") {
     Serial.printf("ID %s\n", myId);
+    printGroup();
+  } else if (line.startsWith("GROUP ")) {
+    // Stored as 4 ID bytes then 16 key bytes, so the group survives a restart.
+    char idHex[9], keyHex[33];
+    uint8_t group[GID_LEN + 16];
+    int end = 0;
+    if (line == "GROUP demo") {
+      prefs.remove("group");
+      useGroup(DEMO_GID, DEMO_KEY, true);
+    } else if (sscanf(line.c_str(), "GROUP %8s %32s%n", idHex, keyHex, &end) == 2 && end == (int)line.length() &&
+               fromHex(idHex, group, GID_LEN) && fromHex(keyHex, group + GID_LEN, 16)) {
+      prefs.putBytes("group", group, sizeof(group));
+      useGroup(group, group + GID_LEN, false);
+    } else {
+      Serial.printf("ERR bad group\n");
+      return;
+    }
+    printGroup();
+    drawScreen();
   } else if (sscanf(line.c_str(), "SEND %u %n", &n, &textAt) == 1 && textAt > 0) {
     String text = line.substring(textAt);
     if (text.length() > MAX_TEXT) {
@@ -446,6 +555,15 @@ void setup() {
   pinMode(LED_PIN, OUTPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   Serial.printf("ID %s\n", myId);
+
+  mbedtls_gcm_init(&gcm);
+  prefs.begin("lora");
+  uint8_t group[GID_LEN + 16];
+  if (prefs.getBytesLength("group") == sizeof(group) && prefs.getBytes("group", group, sizeof(group)) == sizeof(group))
+    useGroup(group, group + GID_LEN, false);
+  else
+    useGroup(DEMO_GID, DEMO_KEY, true);
+  printGroup();
 
   radio.setDio1Action(onDio1);
   radio.startReceive();
@@ -528,10 +646,11 @@ void loop() {
 
   if (rxFlag) {
     rxFlag = false;
-    String pkt;
-    int state = radio.readData(pkt);
+    uint8_t frame[256];
+    size_t len = radio.getPacketLength();
+    int state = radio.readData(frame, len);
     radio.startReceive();
-    if (state == RADIOLIB_ERR_NONE) handleRadio(pkt);
+    if (state == RADIOLIB_ERR_NONE) receiveFrame(frame, len);
     else if (state != RADIOLIB_ERR_CRC_MISMATCH) Serial.printf("ERR radio rx %d\n", state);
   }
 
@@ -549,12 +668,8 @@ void serviceOutbox() {
   }
   if (!next || (int32_t)(millis() - next->nextAt) < 0) return;
   if (next->tries == TRIES) {
-    next->active = false;
-    Serial.printf("FAILED %u\n", next->n);
-    if (next->n == presetN) {
-      presetState = "Niet afgeleverd";
-      drawScreen();
-    }
+    failMessage(*next);
+    drawScreen();
     return;
   }
   transmit("M " + String(myId) + " " + next->n + " " + next->text);
