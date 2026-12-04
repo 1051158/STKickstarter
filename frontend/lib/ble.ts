@@ -9,9 +9,12 @@ const UNLOCK = uuid('2');
 const GROUP = uuid('3');
 const NAME = uuid('4');
 const FRIENDS = uuid('5');
+const PRESETS = uuid('6');
 
 const NAME_LEN = 12;
 const MAX_FRIENDS = 8;
+export const PRESET_LEN = 26;
+export const MAX_PRESETS = 8;
 const TIMEOUT_MS = 20000;
 
 // The few Web Bluetooth types we use; TypeScript's DOM lib doesn't have them.
@@ -55,16 +58,15 @@ const messages: Record<BleErrorKind, string> = {
 export const bleError = (kind: BleErrorKind) => new BleError(kind, messages[kind]);
 const fail = bleError;
 
-// Names on the board are 1-12 printable ASCII characters: drop accents, replace anything else.
-function boardName(name: string, fallback: string): string {
-  const ascii = name
+// Text on the board is printable ASCII: drop accents, replace anything else, cut to maxLen. Can be empty.
+export function boardText(text: string, maxLen = Infinity): string {
+  return text
     .normalize('NFKD')
     .replace(/[̀-ͯ]/g, '')
     .replace(/[^\x20-\x7e]/g, '?')
     .trim()
-    .slice(0, NAME_LEN)
+    .slice(0, maxLen)
     .trim();
-  return ascii || fallback;
 }
 
 export type Friend = { deviceId: string; name: string };
@@ -72,7 +74,7 @@ export type Friend = { deviceId: string; name: string };
 function friendsText(friends: Friend[]): string {
   return friends
     .slice(0, MAX_FRIENDS)
-    .map((f) => `${f.deviceId} ${boardName(f.name, f.deviceId)}`)
+    .map((f) => `${f.deviceId} ${boardText(f.name, NAME_LEN) || f.deviceId}`)
     .join('\n');
 }
 
@@ -83,7 +85,7 @@ const ascii = (text: string) => new TextEncoder().encode(text);
 export type Session = {
   deviceId: string;
   unlock(code: string): Promise<void>;
-  write(group: { id: string; key: string }, name: string, friends: Friend[]): Promise<void>;
+  write(group: { id: string; key: string }, name: string, friends: Friend[], presets: string[]): Promise<void>;
   disconnect(): void;
   onDisconnect(handler: () => void): void;
 };
@@ -125,8 +127,8 @@ export async function connectBoard(): Promise<Session> {
 
   const server = await step(() => gatt.connect());
   const service = await step(() => server.getPrimaryService(SERVICE));
-  const [unlockChr, groupChr, nameChr, friendsChr] = await step(() =>
-    Promise.all([UNLOCK, GROUP, NAME, FRIENDS].map((u) => service.getCharacteristic(u))),
+  const [unlockChr, groupChr, nameChr, friendsChr, presetsChr] = await step(() =>
+    Promise.all([UNLOCK, GROUP, NAME, FRIENDS, PRESETS].map((u) => service.getCharacteristic(u))),
   );
 
   return {
@@ -146,10 +148,13 @@ export async function connectBoard(): Promise<Session> {
         throw fail(wrongTries >= 3 ? 'tooManyTries' : 'wrongCode');
       }
     },
-    async write(group, name, friends) {
+    async write(group, name, friends, presets) {
       await step(() => groupChr.writeValueWithResponse(new Uint8Array([...hexBytes(group.id), ...hexBytes(group.key)])));
-      await step(() => nameChr.writeValueWithResponse(ascii(boardName(name, 'Buddy'))));
+      await step(() => nameChr.writeValueWithResponse(ascii(boardText(name, NAME_LEN) || 'Buddy')));
       await step(() => friendsChr.writeValueWithResponse(ascii(friendsText(friends))));
+      // Empty brings back the board's six defaults.
+      const lines = presets.map((p) => boardText(p, PRESET_LEN)).filter(Boolean).slice(0, MAX_PRESETS);
+      await step(() => presetsChr.writeValueWithResponse(ascii(lines.join('\n'))));
     },
     disconnect() {
       disconnectHandler = () => {};
