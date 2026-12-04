@@ -36,7 +36,7 @@ export default function App() {
   }
 
   let content: ReactNode;
-  if (tab === 'connect') content = <ConnectDeviceScreen />;
+  if (tab === 'connect') content = <ConnectDeviceScreen room={room} userId={userId} onJoinGroup={() => setTab('home')} />;
   else if (room) content = <RoomScreen room={room} userId={userId} onLeft={() => setRoom(null)} />;
   else if (displayName) content = <GroupsScreen displayName={displayName} onOpened={setRoom} />;
   else {
