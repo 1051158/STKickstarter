@@ -17,6 +17,15 @@ export type Room = {
   pin: string;
   created_by: string;
   created_at: string;
+  group_id: string; // radio group for the boards: 8 hex characters, uppercase
+  group_key: string; // its AES key: 32 hex characters
+};
+
+export type Member = {
+  user_id: string;
+  display_name: string;
+  joined_at: string;
+  device_id: string | null; // the member's board, as in Buddy-<ID>
 };
 
 export async function ensureUserId(): Promise<string> {
