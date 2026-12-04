@@ -14,6 +14,8 @@
 // Test tools:             SNIFF on|off prints RAW <frame hex> for every frame | RAWTX <frame hex> sends bytes as they are
 // Location, host to board: FINDME | SETPOS <lat> <lon> | SETPOS off
 // Location, board to host: GPS <fix 0|1|2> <sats> <lat> <lon> <kmh> <course> <hdop>
+// Tilt (optional ADXL345 on I2C), host to board: TILT
+// Tilt, board to host:     TILT none | TILT <x_g> <y_g> <z_g> <pitch> <roll>, also with every GPS report
 //                          PEER <id> <lat> <lon> <age_s> <dist_m> <bearing> <rssi> <snr> | FINDME <from> | FINDSENT
 //                          age_s is -1 for a position saved before a restart
 // Radio packets:          M <from> <n> <text> | A <acker> <origFrom> <n> | R <reader> <origFrom> <n>
@@ -28,6 +30,7 @@
 #include <Adafruit_ST7735.h>
 #include <TinyGPSPlus.h>
 #include <NimBLEDevice.h>
+#include <Wire.h>
 
 // SX1262
 #define LORA_CS 8
@@ -69,6 +72,11 @@
 
 #define POS_EVERY_MS 15000   // a position packet is ~110 ms on air, so 0.7% duty cycle
 #define REPORT_EVERY_MS 2000
+
+// ADXL345 accelerometer (GY-291 board), optional. The default I2C pins 41/42 drive the screen, so it uses 5 and 6.
+// It measures tilt only. Which way the board faces needs a magnetometer as well, see issue #26.
+#define ACCEL_SDA 5
+#define ACCEL_SCL 6
 #define PEER_STALE_S 120
 #define NEARBY_M 15          // GNSS error is a few metres: below this an arrow misleads
 #define WALKING_KMH 2.0      // above this, GNSS course tells which way the user faces
@@ -952,6 +960,53 @@ void sendFindMe() {
   Serial.printf("FINDSENT\n");
 }
 
+uint8_t accelAddr = 0;  // 0 when no ADXL345 answered
+
+uint8_t accelRead(uint8_t reg, uint8_t *buf, uint8_t n) {
+  Wire.beginTransmission(accelAddr);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return 0;
+  return Wire.requestFrom(accelAddr, n) == n ? Wire.readBytes(buf, n) : 0;
+}
+
+void accelWrite(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(accelAddr);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+
+// The GY-291 answers on 0x53 when SDO is low or unconnected, 0x1D when SDO is high.
+void accelBegin() {
+  for (uint8_t addr : {0x53, 0x1D}) {
+    accelAddr = addr;
+    uint8_t id = 0;
+    if (accelRead(0x00, &id, 1) == 1 && id == 0xE5) {  // DEVID
+      accelWrite(0x31, 0x08);                           // DATA_FORMAT: full resolution, +-2 g, 256 per g
+      accelWrite(0x2C, 0x0A);                           // BW_RATE: 100 Hz
+      accelWrite(0x2D, 0x08);                           // POWER_CTL: measure
+      Serial.printf("# tilt sensor ADXL345 at 0x%02X\n", addr);
+      return;
+    }
+  }
+  accelAddr = 0;
+}
+
+// Prints TILT with the acceleration in g and the tilt in degrees. Flat on a table, screen up, reads about 0 0 1 0 0.
+void printTilt() {
+  uint8_t b[6];
+  if (!accelAddr || accelRead(0x32, b, 6) != 6) {
+    Serial.printf("TILT none\n");
+    return;
+  }
+  float x = (int16_t)(b[0] | b[1] << 8) / 256.0f;
+  float y = (int16_t)(b[2] | b[3] << 8) / 256.0f;
+  float z = (int16_t)(b[4] | b[5] << 8) / 256.0f;
+  float pitch = atan2f(-x, sqrtf(y * y + z * z)) * RAD_TO_DEG;
+  float roll = atan2f(y, z) * RAD_TO_DEG;
+  Serial.printf("TILT %.2f %.2f %.2f %.0f %.0f\n", x, y, z, pitch, roll);
+}
+
 void handleSerial(const String &line) {
   char from[5] = "";
   unsigned n = 0;
@@ -961,6 +1016,9 @@ void handleSerial(const String &line) {
     printGroup();
     printNames();
     printLast();
+  } else if (line == "TILT") {
+    if (!accelAddr) accelBegin();
+    printTilt();
   } else if (line == "SETUP on") {
     openSetup();
   } else if (line == "SETUP off") {
@@ -1058,6 +1116,9 @@ void setup() {
   gnssSerial.begin(115200, SERIAL_8N1, GNSS_RX, GNSS_TX);
   pinMode(LED_PIN, OUTPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
+  Wire.begin(ACCEL_SDA, ACCEL_SCL, 100000);
+  Wire.setTimeOut(20);  // a missing sensor costs at most a few ms per report
+  accelBegin();
   Serial.printf("ID %s\n", myId);
 
   mbedtls_gcm_init(&gcm);
@@ -1157,6 +1218,7 @@ void serviceLocation() {
     Serial.printf("PEER %s %.6f %.6f %ld %.0f %.0f %.0f %.1f\n", p.id, p.lat, p.lon, age, dist, bearing, p.rssi,
                   p.snr);
   }
+  if (accelAddr) printTilt();
   if (!flashing) drawScreen();
 }
 

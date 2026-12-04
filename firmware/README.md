@@ -64,6 +64,29 @@ Closer than 15 metres the screen shows `Dichtbij` instead of an arrow, because G
 
 The chat screen shows the board's name and ID (for example `Anna  ID 0E58`), its group (`Groep 1A2B3C4D`, or `Groep demo, stel groep in`), message counts, the last signal and the last message it received, with the sender's name if it is a friend. The last message stays after a restart.
 
+## Tilt sensor (optional)
+
+A GY-291 board with an ADXL345 accelerometer tells how the board is tilted. It can't tell which way the board faces: an accelerometer feels gravity, and gravity points down no matter which way you turn. For the facing direction it needs a magnetometer as well (issue #26). The tilt then corrects the compass when you hold the board at an angle.
+
+Wiring, with the USB cable unplugged:
+
+| GY-291 | Wireless Tracker |
+|---|---|
+| GND | GND |
+| VCC | 3V3 |
+| CS | 3V3 (selects I2C) |
+| SDA | GPIO 5 |
+| SCL | GPIO 6 |
+| SDO, INT1, INT2 | not connected |
+
+The usual I2C pins 41 and 42 already drive the screen, so the sensor uses 5 and 6. To use other free pins, change `ACCEL_SDA` and `ACCEL_SCL` in `src/main.cpp`. The board works the same without the sensor.
+
+At start-up the serial output shows `# tilt sensor ADXL345 at 0x53` when it finds the sensor (0x1D if SDO is wired to 3V3). After that every report adds a line `TILT <x> <y> <z> <pitch> <roll>`: the acceleration in g and the tilt in degrees. Flat on a table with the sensor's chip facing up, it reads about `TILT 0.00 0.00 1.00 0 0`. Typing `TILT` asks for a reading at once and looks for the sensor again; `TILT none` means it doesn't answer, so check the wiring. Watch the output with:
+
+```bash
+pio device monitor -b 115200
+```
+
 ## Saved data
 
 A board keeps its data when the power goes. It saves in flash (NVS, the same place as the group):
