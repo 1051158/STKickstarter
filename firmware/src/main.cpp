@@ -97,9 +97,13 @@ const uint8_t DEMO_GID[GID_LEN] = {0xDE, 0x30, 0x00, 0x01};
 const uint8_t DEMO_KEY[16] = {0x4b, 0x69, 0x63, 0x6b, 0x73, 0x74, 0x61, 0x72,
                               0x74, 0x65, 0x72, 0x20, 0x64, 0x65, 0x6d, 0x6f};
 
-// Preset messages, picked with the USER button. At most 13 characters, so each fits one line at text size 2.
-const char *PRESETS[] = {"Waar ben je?", "Kom naar mij", "Wacht op mij", "Alles goed", "Bij de bar", "Ga naar huis"};
-const int NUM_PRESETS = sizeof(PRESETS) / sizeof(PRESETS[0]);
+// Preset messages, picked with the USER button. The app can replace them over Bluetooth: up to 8, each up to
+// 26 characters, which fills two lines at text size 2. These are the defaults until then.
+#define MAX_PRESETS 8
+#define PRESET_LEN 26
+const char *DEFAULT_PRESETS[] = {"Waar ben je?", "Kom naar mij", "Wacht op mij", "Alles goed", "Bij de bar", "Ga naar huis"};
+char presets[MAX_PRESETS][PRESET_LEN + 1];
+int numPresets = 0;
 
 SPIClass loraSpi(FSPI);
 SPIClass tftSpi(HSPI);
@@ -320,11 +324,26 @@ void drawPreset() {
   tft.setTextSize(1);
   tft.setTextColor(ST77XX_YELLOW);
   tft.setCursor(0, 0);
-  tft.printf("Bericht %d/%d", preset + 1, NUM_PRESETS);
+  tft.printf("Bericht %d/%d", preset + 1, numPresets);
   tft.setTextColor(ST77XX_WHITE);
   tft.setTextSize(2);
-  tft.setCursor(0, 22);
-  tft.print(PRESETS[preset]);
+  // 13 characters fit on a line: break a longer preset at its last space before that, or else at 13.
+  const char *text = presets[preset];
+  int len = strlen(text), cut = len;
+  if (len > 13) {
+    cut = 13;
+    for (int i = 13; i > 0; i--)
+      if (text[i] == ' ') {
+        cut = i;
+        break;
+      }
+  }
+  tft.setCursor(0, len > 13 ? 14 : 22);
+  tft.printf("%.*s", cut, text);
+  if (len > 13) {
+    tft.setCursor(0, 32);
+    tft.print(text + cut + (text[cut] == ' '));
+  }
   tft.setTextSize(1);
   tft.setTextColor(ST77XX_GREEN);
   tft.setCursor(0, 50);
@@ -363,7 +382,7 @@ void drawScreen() {
 
 // Queue a message from the board itself; the Mac app hears about it through PRESET.
 void sendPreset() {
-  const char *text = PRESETS[preset];
+  const char *text = presets[preset];
   for (auto &p : outbox) {
     if (!p.active) {
       presetN = PRESET_N0 + presetCount++ % 100000;
@@ -659,6 +678,30 @@ void printNames() {
   if (myName[0]) Serial.printf("NAME %s\n", myName);
   for (auto &f : friends)
     if (f.id[0]) Serial.printf("FRIEND %s %s\n", f.id, f.name);
+  for (int i = 0; i < numPresets; i++) Serial.printf("PRESETTEXT %d %s\n", i + 1, presets[i]);
+}
+
+void defaultPresets() {
+  memset(presets, 0, sizeof(presets));
+  numPresets = sizeof(DEFAULT_PRESETS) / sizeof(DEFAULT_PRESETS[0]);
+  for (int i = 0; i < numPresets; i++) strcpy(presets[i], DEFAULT_PRESETS[i]);
+}
+
+bool printable(const uint8_t *d, size_t n);
+
+// Presets as text, one per line, joined by \n: 1 to 8 lines of 1 to 26 printable characters. Empty means the defaults.
+bool parsePresets(const uint8_t *d, size_t n, char out[MAX_PRESETS][PRESET_LEN + 1], int &count) {
+  memset(out, 0, MAX_PRESETS * (PRESET_LEN + 1));
+  count = 0;
+  for (size_t i = 0; i < n; count++) {
+    size_t end = i;
+    while (end < n && d[end] != '\n') end++;
+    size_t len = end - i;
+    if (count == MAX_PRESETS || len < 1 || len > PRESET_LEN || !printable(d + i, len)) return false;
+    memcpy(out[count], d + i, len);
+    i = end + 1;
+  }
+  return true;
 }
 
 // ---- Setup over Bluetooth LE ----
@@ -669,18 +712,26 @@ void printNames() {
 #define GROUP_CHR "424f0003-ceeb-4013-a183-aeb2de5dbed2"
 #define NAME_CHR "424f0004-ceeb-4013-a183-aeb2de5dbed2"
 #define FRIENDS_CHR "424f0005-ceeb-4013-a183-aeb2de5dbed2"
+#define PRESETS_CHR "424f0006-ceeb-4013-a183-aeb2de5dbed2"
+#define GATT_VERSION 2  // raise when characteristics are added or removed
 
-enum { EV_UNLOCKED = 1, EV_WRONG = 2, EV_LOCKED = 4, EV_BAD = 8, EV_GROUP = 16, EV_NAME = 32, EV_FRIENDS = 64, EV_CLOSE = 128 };
-portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;  // guards bleEvents and newGroup between the two tasks
-uint8_t bleEvents = 0, newGroup[GID_LEN + 16];
+enum {
+  EV_UNLOCKED = 1, EV_WRONG = 2, EV_LOCKED = 4, EV_BAD = 8, EV_GROUP = 16, EV_NAME = 32, EV_FRIENDS = 64,
+  EV_CLOSE = 128, EV_PRESETS = 256
+};
+portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;  // guards bleEvents, newGroup and newPresets between the two tasks
+uint16_t bleEvents = 0;
+uint8_t newGroup[GID_LEN + 16];
+char newPresets[MAX_PRESETS][PRESET_LEN + 1];
+int newPresetCount = 0;
 // Only the connection that wrote the right code may write, so a second client that connected earlier gets nothing.
 volatile uint16_t unlockedConn = BLE_HS_CONN_HANDLE_NONE;
 volatile bool wrote = false;
 uint8_t wrongTries = 0;
 NimBLEServer *bleServer;
-NimBLECharacteristic *unlockChr, *groupChr, *nameChr, *friendsChr;
+NimBLECharacteristic *unlockChr, *groupChr, *nameChr, *friendsChr, *presetsChr;
 
-void bleEvent(uint8_t ev) {
+void bleEvent(uint16_t ev) {
   taskENTER_CRITICAL(&bleMux);
   bleEvents |= ev;
   taskEXIT_CRITICAL(&bleMux);
@@ -712,14 +763,23 @@ bool parseFriends(const uint8_t *d, size_t n, Friend *out) {
 }
 
 struct SetupCallbacks : NimBLEServerCallbacks, NimBLECharacteristicCallbacks {
-  void onConnect(NimBLEServer *, NimBLEConnInfo &) override { wrote = false; }
+  void onConnect(NimBLEServer *server, NimBLEConnInfo &info) override {
+    // The framework's sdkconfig sets 3 connections and overrides the build flag, so the limit of one is kept here.
+    if (server->getConnectedCount() > 1) {
+      server->disconnect(info.getConnHandle());
+      return;
+    }
+    wrote = false;
+  }
 
   void onDisconnect(NimBLEServer *, NimBLEConnInfo &info, int) override {
-    if (info.getConnHandle() == unlockedConn) unlockedConn = BLE_HS_CONN_HANDLE_NONE;
+    bool writer = info.getConnHandle() == unlockedConn;  // only the unlocked connection can have written
+    if (writer) unlockedConn = BLE_HS_CONN_HANDLE_NONE;
     // A long read's follow-up parts skip onRead and send the stored value, so don't leave it for the next client.
     nameChr->setValue("");
     friendsChr->setValue("");
-    if (wrote) bleEvent(EV_CLOSE);
+    presetsChr->setValue("");
+    if (wrote && writer) bleEvent(EV_CLOSE);
   }
 
   // Name and friends are only written in this task, so reading them here needs no lock. Like writes, they wait for
@@ -736,6 +796,10 @@ struct SetupCallbacks : NimBLEServerCallbacks, NimBLECharacteristicCallbacks {
       String text;
       for (auto &f : friends)
         if (f.id[0]) text += (text.length() ? "\n" : "") + String(f.id) + " " + f.name;
+      c->setValue(text.c_str());
+    } else if (c == presetsChr) {
+      String text;
+      for (int i = 0; i < numPresets; i++) text += (i ? "\n" : "") + String(presets[i]);
       c->setValue(text.c_str());
     }
   }
@@ -759,6 +823,8 @@ struct SetupCallbacks : NimBLEServerCallbacks, NimBLECharacteristicCallbacks {
     }
     if (info.getConnHandle() != unlockedConn) return bleEvent(EV_LOCKED);
     Friend parsed[MAX_FRIENDS];
+    char parsedPresets[MAX_PRESETS][PRESET_LEN + 1];
+    int presetCount;
     if (c == groupChr && n == GID_LEN + 16) {
       taskENTER_CRITICAL(&bleMux);
       memcpy(newGroup, d, n);
@@ -771,6 +837,12 @@ struct SetupCallbacks : NimBLEServerCallbacks, NimBLECharacteristicCallbacks {
     } else if (c == friendsChr && parseFriends(d, n, parsed)) {
       memcpy(friends, parsed, sizeof(friends));
       bleEvent(EV_FRIENDS);
+    } else if (c == presetsChr && parsePresets(d, n, parsedPresets, presetCount)) {
+      taskENTER_CRITICAL(&bleMux);  // loop() draws and sends presets, so it swaps them in itself
+      memcpy(newPresets, parsedPresets, sizeof(newPresets));
+      newPresetCount = presetCount;
+      bleEvents |= EV_PRESETS;
+      taskEXIT_CRITICAL(&bleMux);
     } else {
       return bleEvent(EV_BAD);
     }
@@ -793,8 +865,15 @@ void initBle() {
   groupChr = svc->createCharacteristic(GROUP_CHR, W, GID_LEN + 16);
   nameChr = svc->createCharacteristic(NAME_CHR, R | W, NAME_LEN);
   friendsChr = svc->createCharacteristic(FRIENDS_CHR, R | W, MAX_FRIENDS * (6 + NAME_LEN));
-  for (auto c : {unlockChr, groupChr, nameChr, friendsChr}) c->setCallbacks(&setupCallbacks);
+  presetsChr = svc->createCharacteristic(PRESETS_CHR, R | W, MAX_PRESETS * (PRESET_LEN + 1));
+  for (auto c : {unlockChr, groupChr, nameChr, friendsChr, presetsChr}) c->setCallbacks(&setupCallbacks);
   bleServer->start();
+  // Phones and Macs cache the characteristics of a board they paired with. When this firmware changes them, tell
+  // paired clients once: the indication is kept for each of them and sent when it connects again.
+  if (prefs.getUChar("gattv", 1) != GATT_VERSION) {
+    bleServer->sendServiceChangedIndication();
+    prefs.putUChar("gattv", GATT_VERSION);
+  }
   NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
   adv->setName(bleName);
   adv->addServiceUUID(SETUP_SVC);  // doesn't fit next to the name, so it goes in the scan response
@@ -830,11 +909,16 @@ void closeSetup() {
 
 void serviceSetup() {
   if (!setupOpen) return;
-  uint8_t ev, group[GID_LEN + 16];
+  uint16_t ev;
+  uint8_t group[GID_LEN + 16];
   taskENTER_CRITICAL(&bleMux);
   ev = bleEvents;
   bleEvents = 0;
   memcpy(group, newGroup, sizeof(group));
+  if (ev & EV_PRESETS) {
+    memcpy(presets, newPresets, sizeof(presets));
+    numPresets = newPresetCount;
+  }
   taskEXIT_CRITICAL(&bleMux);
   if (ev & EV_UNLOCKED) Serial.printf("SETUP unlocked\n");
   if (ev & EV_WRONG) Serial.printf("SETUP wrong code\n");
@@ -844,7 +928,17 @@ void serviceSetup() {
   // A write during the save sets the event again, so the next pass saves the newer value.
   if (ev & EV_NAME) prefs.putString("name", myName);
   if (ev & EV_FRIENDS) prefs.putBytes("friends", friends, sizeof(friends));
-  if (ev & (EV_NAME | EV_FRIENDS)) {
+  if (ev & EV_PRESETS) {
+    if (!numPresets) {
+      defaultPresets();
+      prefs.remove("presets");
+    } else {
+      prefs.putBytes("presets", presets, sizeof(presets));
+    }
+    if (preset >= numPresets) preset = 0;
+    presetSent = -1;  // its delivery state belongs to the old list
+  }
+  if (ev & (EV_NAME | EV_FRIENDS | EV_PRESETS)) {
     printNames();
     drawScreen();
   }
@@ -977,6 +1071,13 @@ void setup() {
   restoreState();
   prefs.getString("name", myName, sizeof(myName));
   if (prefs.getBytesLength("friends") == sizeof(friends)) prefs.getBytes("friends", friends, sizeof(friends));
+  defaultPresets();
+  if (prefs.getBytesLength("presets") == sizeof(presets)) {
+    prefs.getBytes("presets", presets, sizeof(presets));
+    numPresets = 0;
+    while (numPresets < MAX_PRESETS && presets[numPresets][0]) numPresets++;
+    if (!numPresets) defaultPresets();
+  }
   printNames();
   printLast();
   txCtr = txCtrEnd = prefs.getUInt("ctr", 0);  // the first transmit reserves the next block
@@ -1012,7 +1113,7 @@ void serviceLocation() {
       } else if (screen == CHAT) {
         screen = PRESET;
         preset = 0;
-      } else if (++preset == NUM_PRESETS) {
+      } else if (++preset >= numPresets) {
         screen = LOCATE;
       }
     } else if (screen == PRESET) {

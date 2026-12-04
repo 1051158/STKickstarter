@@ -22,6 +22,8 @@ UNLOCK = "424f0002-ceeb-4013-a183-aeb2de5dbed2"
 GROUP = "424f0003-ceeb-4013-a183-aeb2de5dbed2"
 NAME = "424f0004-ceeb-4013-a183-aeb2de5dbed2"
 FRIENDS = "424f0005-ceeb-4013-a183-aeb2de5dbed2"
+PRESETS = "424f0006-ceeb-4013-a183-aeb2de5dbed2"
+DEFAULT_PRESETS = ["Waar ben je?", "Kom naar mij", "Wacht op mij", "Alles goed", "Bij de bar", "Ga naar huis"]
 DEMO = bytes.fromhex("DE300001") + b"Kickstarter demo"  # the built-in demo group: ID and key
 T0 = time.time()
 
@@ -99,7 +101,7 @@ class Board:
             await asyncio.sleep(0.1)
 
     def info(self):
-        """GROUP, NAME and FRIEND lines from INFO: (group, name or None, {id: name})."""
+        """GROUP, NAME, FRIEND and PRESETTEXT lines from INFO: (group, name or None, {id: name}, [presets])."""
         since = self.mark()
         self.send("INFO")
         self.wait(r"GROUP ", since, 3)
@@ -108,6 +110,7 @@ class Board:
         group = next((l[6:] for l in lines if l.startswith("GROUP ")), None)
         name = next((l[5:] for l in lines if l.startswith("NAME ")), None)
         friends = dict(l[7:].split(" ", 1) for l in lines if l.startswith("FRIEND "))
+        self.presets = [l.split(" ", 2)[2] for l in lines if l.startswith("PRESETTEXT ")]
         return group, name, friends
 
     def hard_reset(self):
@@ -171,8 +174,9 @@ async def write(board, client, uuid, value, label):
     await client.write_gatt_char(uuid, value, response=True)
 
 
-async def setup(board, group, name, friends):
-    """Opens the window and writes group, name and friends; returns what the board answered."""
+async def setup(board, group, name, friends, presets=None):
+    """Opens the window and writes group, name, friends and, if given, presets; returns what the board answered.
+    Before valid presets it writes a list with one preset of 27 characters, which the board must refuse."""
     say(f"--- {board.name}: setup over Bluetooth")
     code = await board.open_setup()
     client = await board.connect()
@@ -184,11 +188,19 @@ async def setup(board, group, name, friends):
     await write(board, client, GROUP, group, f"group {group[:4].hex().upper()} and its key")
     await write(board, client, NAME, name.encode(), f"name {name!r}")
     await write(board, client, FRIENDS, friends.encode(), f"friends {friends!r}")
+    refused = None
+    if presets is not None:
+        if presets:
+            since_bad = board.mark()
+            await write(board, client, PRESETS, ("x" * 27).encode(), "a preset of 27 characters")
+            refused = bool(await board.await_line(r"SETUP bad value$", since_bad, 5))
+        await write(board, client, PRESETS, "\n".join(presets).encode(), f"presets {presets!r}")
     joined = await board.await_line(rf"GROUP {group[:4].hex().upper()}$", since, 5)
     await asyncio.sleep(1)
     read_name = (await client.read_gatt_char(NAME)).decode()
     read_friends = (await client.read_gatt_char(FRIENDS)).decode()
-    say(f"{board.name} ~ read name {read_name!r}, friends {read_friends!r}")
+    read_presets = (await client.read_gatt_char(PRESETS)).decode().split("\n")
+    say(f"{board.name} ~ read name {read_name!r}, friends {read_friends!r}, presets {read_presets!r}")
     try:
         key = await client.read_gatt_char(GROUP)
         say(f"{board.name} ~ read group gave {len(key)} bytes")
@@ -200,7 +212,8 @@ async def setup(board, group, name, friends):
     await client.disconnect()
     closed = await board.await_line(r"SETUP closed$", since_close, 5)
     return {"open": True, "unlocked": bool(unlocked), "joined": bool(joined), "name": read_name,
-            "friends": read_friends, "group_read": group_read, "closed": bool(closed)}
+            "friends": read_friends, "presets": read_presets, "too_long_refused": refused, "group_read": group_read,
+            "closed": bool(closed)}
 
 
 async def main():
@@ -209,6 +222,7 @@ async def main():
     n = int(time.time()) % 50000 + 1000
     gid, key = os.urandom(4), os.urandom(16)
     names = {a: "Anna", b: "Bram"}
+    presets = ["Waar ben je?", "Ik ben hier", "Kom naar mij toe", "Ik ben bij het hoofdpodium"]  # the last is 26
     try:
         say("--- a. setup closed: no advert, no code")
         heard = await advertised([a, b])
@@ -247,13 +261,17 @@ async def main():
         say(f"--- c. both boards get group {gid.hex().upper()}, a name and each other as friend")
         got = {}
         for board, other in ((a, b), (b, a)):
-            got[board] = await setup(board, gid + key, names[board], f"{other.id} {names[other]}")
+            got[board] = await setup(board, gid + key, names[board], f"{other.id} {names[other]}",
+                                     presets if board is a else None)
             r = got[board]
             check(f"c. {board.name} unlocked with the code and took group, name and friend",
                   r["open"] and r["unlocked"] and r["joined"] and r["name"] == names[board]
                   and r["friends"] == f"{other.id} {names[other]}", str(r))
             check(f"c. {board.name}: reading the group characteristic fails", r["open"] and not r["group_read"])
             check(f"c. {board.name}: disconnecting after the writes closes the window", r.get("closed", False))
+        check("c. A refused a preset of 27 characters and took 4 presets, B kept the 6 defaults",
+              got[a].get("too_long_refused") is True and got[a].get("presets") == presets
+              and got[b].get("presets") == DEFAULT_PRESETS, f"A {got[a].get('presets')}, B {got[b].get('presets')}")
         heard = await advertised([a, b])
         check("c. windows closed: neither board advertises", not heard, f"heard {heard}")
 
@@ -264,8 +282,9 @@ async def main():
         for board, other in ((a, b), (b, a)):
             group, name, friends = board.info()
             ok = ok and group == gid.hex().upper() and name == names[board] and friends == {other.id: names[other]}
-            say(f"    {board.name}: GROUP {group}, NAME {name}, FRIENDS {friends}")
-        check("d. group, name and friends survive a hard reset", ok)
+            ok = ok and board.presets == (presets if board is a else DEFAULT_PRESETS)
+            say(f"    {board.name}: GROUP {group}, NAME {name}, FRIENDS {friends}, PRESETS {board.presets}")
+        check("d. group, name, friends and presets survive a hard reset", ok)
 
         say("--- e. A sends a message and both share test positions")
         sa, sb = a.mark(), b.mark()
@@ -283,12 +302,12 @@ async def main():
         check("e. B's locate data has A, and B knows A by name (the screen shows the name)",
               bool(peer) and friends.get(a.id) == names[a], f"PEER {'yes' if peer else 'no'}, FRIEND {friends}")
     finally:
-        say("--- f. clean up over Bluetooth: demo group, no name, no friends")
+        say("--- f. clean up over Bluetooth: demo group, no name, no friends, default presets")
         for board in (a, b):
             board.send("SETPOS off")
         for board in (a, b):
             try:
-                r = await setup(board, DEMO, "", "")
+                r = await setup(board, DEMO, "", "", [])
                 say(f"    {board.name}: {r}")
             except Exception as e:
                 say(f"{board.name} ~ Bluetooth clean up failed: {e}")
@@ -298,8 +317,8 @@ async def main():
             group, name, friends = board.info()
             if group != "DE300001":
                 board.send("GROUP demo")  # leave the board usable even if Bluetooth failed
-            ok = ok and group == "DE300001" and name is None and not friends
-        check("f. both on the demo group with no name or friends", ok)
+            ok = ok and group == "DE300001" and name is None and not friends and board.presets == DEFAULT_PRESETS
+        check("f. both on the demo group with no name or friends and the default presets", ok)
 
     passed = sum(results)
     print(f"\n{passed}/{len(results)} checks passed")
