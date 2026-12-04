@@ -31,4 +31,11 @@ This opens http://localhost:8082. Saving a file updates the page without a full 
 
 ### Live version
 
-The test version runs at https://stkickstarter.expo.app on EAS Hosting, against the hosted Supabase project `stkickstarter`. To publish a new version, run `npm run deploy` in `frontend/` (you need to be logged in with `npx eas-cli login`). New migrations aren't applied to the hosted database automatically yet, so apply them before deploying code that needs them.
+The test version runs at https://stkickstarter.expo.app on EAS Hosting, against the hosted Supabase project `stkickstarter`. To publish a new version, run `npm run deploy` in `frontend/` (you need to be logged in with `npx eas-cli login`). New migrations aren't applied to the hosted database automatically yet, so apply them before deploying code that needs them. From the repo root:
+
+```sh
+npx supabase@2 link --project-ref mgennpgusxvqywzublhc
+npx supabase@2 db push
+```
+
+The CLI needs an access token from https://supabase.com/dashboard/account/tokens, in `SUPABASE_ACCESS_TOKEN` or through `npx supabase@2 login`, and link asks for the database password. Keep the `@2`: Supabase CLI 3 rejects `[inbucket]` in `supabase/config.toml`, which CLI 2 needs, and `db push` in CLI 3 goes to the local stack unless you add `--remote`.
