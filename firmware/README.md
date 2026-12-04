@@ -107,7 +107,7 @@ You can send a message without the Mac app. Press the USER button briefly until 
 
 The other board shows the message on its chat screen. If a board is plugged into the Mac app, the message also appears in its chat pane with the usual ticks. In the Mac app, the `Presets` menu next to each message box sends the same six with one pick, and leaves whatever you were typing in the box.
 
-The defaults live in `DEFAULT_PRESETS` in `src/main.cpp`, with a copy in `PRESETS` in `chat/index.html`. Change both together. A preset can be up to 26 characters: the board shows 13 per line, so a longer one breaks at its last space before the 13th character and goes onto a second line. Presets written over Bluetooth only change the board, not the Mac app's menu.
+The defaults live in `DEFAULT_PRESETS` in `src/main.cpp`, with a copy in `PRESETS` in `chat/index.html`. Change both together. A preset can be up to 26 characters: the board shows 13 per line, so a longer one breaks at its last space before the 13th character and goes onto a second line. Presets written over Bluetooth only change the board, not the Mac app's menu. The web app keeps each group's presets (any member can edit them on the group screen) and writes them to the board during Connect. A new group starts with the same six, set as the column default in `supabase/migrations/20261204130000_room_presets.sql`.
 
 Without GPS you can still test on a desk: type `SETPOS <lat> <lon>` in a serial monitor (or use the test position in the Mac app) to give a board a pretend position, and `SETPOS off` to go back to GPS. With one board set to `52.3731 4.8925` and the other to `52.3776 4.8925`, the boards show 500 m at 0° (north) and 180° (south).
 

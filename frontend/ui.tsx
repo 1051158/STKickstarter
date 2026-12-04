@@ -60,7 +60,7 @@ export function Field({ label, onFocus, onBlur, ...props }: TextInputProps & { l
       accessibilityLabel={label}
       placeholder={label}
       placeholderTextColor={colors.text}
-      style={[styles.glass, styles.input, focused && styles.inputFocused]}
+      style={[styles.glass, styles.input, props.multiline && styles.multiline, focused && styles.inputFocused]}
       onFocus={(e) => { setFocused(true); onFocus?.(e); }}
       onBlur={(e) => { setFocused(false); onBlur?.(e); }}
       {...props}
@@ -177,6 +177,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: space.inputInset,
     outlineColor: 'transparent',
   },
+  multiline: { height: 'auto', paddingVertical: space.m, borderRadius: radius.card },
   inputFocused: { borderColor: colors.focusBorder },
   button: {
     width: size.button,

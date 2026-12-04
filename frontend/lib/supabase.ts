@@ -19,6 +19,7 @@ export type Room = {
   created_at: string;
   group_id: string; // radio group for the boards: 8 hex characters, uppercase
   group_key: string; // its AES key: 32 hex characters
+  presets: string[]; // quick messages for the boards: 1 to 8, each 1 to 26 printable ASCII characters
 };
 
 export type Member = {

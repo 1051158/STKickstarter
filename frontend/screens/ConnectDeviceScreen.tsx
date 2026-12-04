@@ -10,7 +10,7 @@ export default function ConnectDeviceScreen({ room, userId, onJoinGroup }: Props
   const [phase, setPhase] = useState<Phase>('idle');
   const [deviceId, setDeviceId] = useState<string | null>(null);
   const [code, setCode] = useState('');
-  const [result, setResult] = useState<{ deviceId: string; friends: number } | null>(null);
+  const [result, setResult] = useState<{ deviceId: string; friends: number; presets: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const session = useRef<Session | null>(null);
   const unlocking = useRef(false);
@@ -93,14 +93,16 @@ export default function ConnectDeviceScreen({ room, userId, onJoinGroup }: Props
         .filter((m) => m.user_id !== userId && m.device_id && m.device_id !== s.deviceId)
         .slice(0, 8)
         .map((m) => ({ deviceId: m.device_id!, name: m.display_name }));
-      await s.write({ id: room.group_id, key: room.group_key }, me.display_name, friends);
+      const { data: fresh, error: roomError } = await supabase.from('rooms').select('presets').eq('id', room.id).single();
+      if (roomError) throw roomError;
+      await s.write({ id: room.group_id, key: room.group_key }, me.display_name, friends, fresh.presets);
       const { error: saveError } = await supabase.rpc('set_device_id', { p_room_id: room.id, p_device_id: s.deviceId });
       if (saveError) throw saveError;
       // Disconnecting after the writes closes setup on the board.
       s.disconnect();
       session.current = null;
       unlocking.current = false;
-      setResult({ deviceId: s.deviceId, friends: friends.length });
+      setResult({ deviceId: s.deviceId, friends: friends.length, presets: fresh.presets.length });
       setPhase('done');
     } catch (e) {
       stop(e);
@@ -121,6 +123,9 @@ export default function ConnectDeviceScreen({ room, userId, onJoinGroup }: Props
               ? 'No friends with a board yet. Connect again after they set up theirs.'
               : `${result.friends} ${result.friends === 1 ? 'friend' : 'friends'} on your board`}
           </Body>
+        </Card>
+        <Card label="Quick messages">
+          <Body>{`${result.presets} quick ${result.presets === 1 ? 'message' : 'messages'} on your board`}</Body>
         </Card>
         <Button label="Done" onPress={() => setPhase('idle')} />
       </>
