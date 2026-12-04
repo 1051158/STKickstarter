@@ -8,6 +8,9 @@
 //                         MSG <from> <n> <rssi> <snr> <text> | READ <from> <n> | ERR <text> | LAST <from> <text>
 //                         PRESET <n> <text>: the user sent a preset message with the button
 //                         GROUP <id hex8> | FOREIGN <gid hex8> <rssi> <frame hex> | BADTAG <rssi> | REPLAY <from> <ctr>
+// Setup, host to board:  SETUP on | SETUP off | SETUP code (prints the code, for automated tests)
+// Setup, board to host:  SETUP open | SETUP closed | SETUP code <6 digits> | SETUP unlocked | SETUP wrong code
+//                        SETUP locked (write before unlock) | SETUP bad value | NAME <name> | FRIEND <id> <name>
 // Test tools:             SNIFF on|off prints RAW <frame hex> for every frame | RAWTX <frame hex> sends bytes as they are
 // Location, host to board: FINDME | SETPOS <lat> <lon> | SETPOS off
 // Location, board to host: GPS <fix 0|1|2> <sats> <lat> <lon> <kmh> <course> <hdop>
@@ -24,6 +27,7 @@
 #include <RadioLib.h>
 #include <Adafruit_ST7735.h>
 #include <TinyGPSPlus.h>
+#include <NimBLEDevice.h>
 
 // SX1262
 #define LORA_CS 8
@@ -72,6 +76,11 @@
 #define LONG_PRESS_MS 800
 #define MAX_PEERS 8
 #define PRESET_N0 100000     // presets sent from the board count from here; the Mac app uses 1-65535
+#define SETUP_PRESS_MS 3000  // holding the button this long opens the setup window
+#define SETUP_OPEN_MS 120000
+#define SETUP_TRIES 3        // wrong codes before the window closes
+#define NAME_LEN 12
+#define MAX_FRIENDS 8
 
 #define GID_LEN 4
 #define NONCE_LEN 12
@@ -82,7 +91,8 @@
 #define MAX_SENDERS 16
 #define SAVE_EVERY_MS 60000   // flash wears out after ~100k erases, so changes wait up to a minute
 
-// Built-in demo group, used until a group is set. BLE setup (#7) will replace it.
+// Built-in demo group, used until a group is set over Bluetooth or serial. Its key is public, so on it the board
+// sends no real GPS positions.
 const uint8_t DEMO_GID[GID_LEN] = {0xDE, 0x30, 0x00, 0x01};
 const uint8_t DEMO_KEY[16] = {0x4b, 0x69, 0x63, 0x6b, 0x73, 0x74, 0x61, 0x72,
                               0x74, 0x65, 0x72, 0x20, 0x64, 0x65, 0x6d, 0x6f};
@@ -111,6 +121,26 @@ struct Peer {
   bool restored;  // saved before a restart, so its age is unknown
 };
 Peer peers[MAX_PEERS];
+
+// Names the user gave over Bluetooth: the board's own and its friends', by board ID.
+struct Friend {
+  char id[5];
+  char name[NAME_LEN + 1];
+};
+Friend friends[MAX_FRIENDS];
+char myName[NAME_LEN + 1] = "";
+
+// The friend's name for a board ID, or the ID itself
+const char *nameOf(const char *id) {
+  for (auto &f : friends)
+    if (f.id[0] && strcmp(f.id, id) == 0) return f.name;
+  return id;
+}
+
+// Setup window. The Bluetooth callbacks run in the NimBLE task: they check a write and set an event, loop() acts on it.
+bool setupOpen = false;
+uint32_t setupUntil = 0, setupCode = 0;
+char bleName[12];
 
 // Highest frame counter heard per sender, to drop replays
 struct Sender {
@@ -213,7 +243,8 @@ void drawLocate() {
     uint32_t age = (millis() - p->at) / 1000;
     bool stale = p->restored || age > PEER_STALE_S;
     tft.setTextColor(stale ? ST77XX_RED : ST77XX_YELLOW);
-    tft.printf("Vriend %s", p->id);
+    if (nameOf(p->id) == p->id) tft.printf("Vriend %s", p->id);
+    else tft.print(nameOf(p->id));
     if (own) {
       double dist = TinyGPSPlus::distanceBetween(lat, lon, p->lat, p->lon);
       double bearing = TinyGPSPlus::courseTo(lat, lon, p->lat, p->lon);
@@ -261,6 +292,11 @@ void drawLocate() {
     tft.print("?");
     tft.setTextSize(1);
   }
+  if (demoGroup) {  // the demo group's key is public, so no real position goes out
+    tft.setTextColor(ST77XX_MAGENTA);
+    tft.setCursor(82, 58);
+    tft.print("Stel groep in");
+  }
   tft.setCursor(84, 70);
   tft.setTextColor(own ? ST77XX_GREEN : ST77XX_RED);
   if (own == 2) tft.print("GPS test");
@@ -298,9 +334,28 @@ void drawPreset() {
   tft.print("kort: verder  lang: stuur");
 }
 
+void drawSetup() {
+  tft.fillScreen(ST77XX_BLACK);
+  tft.setTextSize(1);
+  tft.setTextColor(ST77XX_YELLOW);
+  tft.setCursor(0, 0);
+  tft.print("Instellen via Bluetooth");
+  tft.setTextColor(ST77XX_WHITE);
+  tft.setCursor(0, 14);
+  tft.print(bleName);
+  tft.setTextSize(3);
+  tft.setCursor(0, 30);
+  tft.printf("%06lu", (unsigned long)setupCode);
+  tft.setTextSize(1);
+  tft.setTextColor(ST77XX_CYAN);
+  tft.setCursor(0, 64);
+  tft.printf("Nog %lus open", (unsigned long)(setupUntil - millis()) / 1000);
+}
+
 void showStats();
 void drawScreen() {
   if ((int32_t)(millis() - flashUntil) < 0) drawFlash();
+  else if (setupOpen) drawSetup();
   else if (screen == LOCATE) drawLocate();
   else if (screen == PRESET) drawPreset();
   else showStats();
@@ -327,15 +382,17 @@ void showStats() {
   tft.fillScreen(ST77XX_BLACK);
   tft.setCursor(0, 0);
   tft.setTextColor(ST77XX_YELLOW);
-  if (demoGroup) tft.printf("ID %s  Groep demo\n", myId);
-  else tft.printf("ID %s  Groep %02X%02X%02X%02X\n", myId, groupId[0], groupId[1], groupId[2], groupId[3]);
+  if (myName[0]) tft.printf("%s  ID %s\n", myName, myId);
+  else tft.printf("ID %s\n", myId);
+  if (demoGroup) tft.print("Groep demo, stel groep in\n");
+  else tft.printf("Groep %02X%02X%02X%02X\n", groupId[0], groupId[1], groupId[2], groupId[3]);
   tft.setTextColor(ST77XX_WHITE);
   tft.printf("Verzonden %lu  Ontv. %lu\n", sentCount, recvCount);
   tft.printf("RSSI %.0f  SNR %.1f\n", lastRssi, lastSnr);
   tft.setTextColor(ST77XX_CYAN);
-  tft.printf("Van %s:\n", lastFrom);
+  tft.printf("Van %s:\n", nameOf(lastFrom));
   tft.setTextColor(ST77XX_WHITE);
-  tft.print(lastText.substring(0, 26 * 6));
+  tft.print(lastText.substring(0, 26 * 5));
 }
 
 void sendFrame(const uint8_t *frame, size_t len) {
@@ -582,6 +639,220 @@ void useGroup(const uint8_t *gid, const uint8_t *key, bool demo) {
   memset(seen, 0, sizeof(seen));
 }
 
+// Joins a group from 4 ID bytes and 16 key bytes, as sent by GROUP over serial or the group characteristic.
+// Null or the demo group's own bytes go back to the demo group. Stored, so the group survives a restart.
+void setGroup(const uint8_t *group) {
+  saveState();  // the old group's replay table, before it is swapped out
+  if (!group || (memcmp(group, DEMO_GID, GID_LEN) == 0 && memcmp(group + GID_LEN, DEMO_KEY, 16) == 0)) {
+    prefs.remove("group");
+    useGroup(DEMO_GID, DEMO_KEY, true);
+  } else {
+    prefs.putBytes("group", group, GID_LEN + 16);
+    useGroup(group, group + GID_LEN, false);
+  }
+  forgetState();
+  printGroup();
+  drawScreen();
+}
+
+void printNames() {
+  if (myName[0]) Serial.printf("NAME %s\n", myName);
+  for (auto &f : friends)
+    if (f.id[0]) Serial.printf("FRIEND %s %s\n", f.id, f.name);
+}
+
+// ---- Setup over Bluetooth LE ----
+// The characteristics need an encrypted link (LE Secure Connections, Just Works pairing), and nothing is accepted
+// before the client writes the code shown on the screen. The key can only be written, never read.
+#define SETUP_SVC "424f0001-ceeb-4013-a183-aeb2de5dbed2"
+#define UNLOCK_CHR "424f0002-ceeb-4013-a183-aeb2de5dbed2"
+#define GROUP_CHR "424f0003-ceeb-4013-a183-aeb2de5dbed2"
+#define NAME_CHR "424f0004-ceeb-4013-a183-aeb2de5dbed2"
+#define FRIENDS_CHR "424f0005-ceeb-4013-a183-aeb2de5dbed2"
+
+enum { EV_UNLOCKED = 1, EV_WRONG = 2, EV_LOCKED = 4, EV_BAD = 8, EV_GROUP = 16, EV_NAME = 32, EV_FRIENDS = 64, EV_CLOSE = 128 };
+portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;  // guards bleEvents and newGroup between the two tasks
+uint8_t bleEvents = 0, newGroup[GID_LEN + 16];
+// Only the connection that wrote the right code may write, so a second client that connected earlier gets nothing.
+volatile uint16_t unlockedConn = BLE_HS_CONN_HANDLE_NONE;
+volatile bool wrote = false;
+uint8_t wrongTries = 0;
+NimBLEServer *bleServer;
+NimBLECharacteristic *unlockChr, *groupChr, *nameChr, *friendsChr;
+
+void bleEvent(uint8_t ev) {
+  taskENTER_CRITICAL(&bleMux);
+  bleEvents |= ev;
+  taskEXIT_CRITICAL(&bleMux);
+}
+
+bool printable(const uint8_t *d, size_t n) {
+  for (size_t i = 0; i < n; i++)
+    if (d[i] < 0x20 || d[i] > 0x7E) return false;
+  return true;
+}
+
+// Friends as text, one per line: "<ID 4 hex> <name 1-12 chars>", lines joined by \n. Empty means no friends.
+bool parseFriends(const uint8_t *d, size_t n, Friend *out) {
+  memset(out, 0, sizeof(Friend) * MAX_FRIENDS);
+  for (size_t i = 0, count = 0; i < n; count++) {
+    size_t end = i;
+    while (end < n && d[end] != '\n') end++;
+    size_t len = end - i;
+    if (count == MAX_FRIENDS || len < 6 || len > 5 + NAME_LEN || d[i + 4] != ' ' || !printable(d + i + 5, len - 5))
+      return false;
+    for (int k = 0; k < 4; k++) {
+      if (!isxdigit(d[i + k])) return false;
+      out[count].id[k] = toupper(d[i + k]);
+    }
+    memcpy(out[count].name, d + i + 5, len - 5);
+    i = end + 1;
+  }
+  return true;
+}
+
+struct SetupCallbacks : NimBLEServerCallbacks, NimBLECharacteristicCallbacks {
+  void onConnect(NimBLEServer *, NimBLEConnInfo &) override { wrote = false; }
+
+  void onDisconnect(NimBLEServer *, NimBLEConnInfo &info, int) override {
+    if (info.getConnHandle() == unlockedConn) unlockedConn = BLE_HS_CONN_HANDLE_NONE;
+    // A long read's follow-up parts skip onRead and send the stored value, so don't leave it for the next client.
+    nameChr->setValue("");
+    friendsChr->setValue("");
+    if (wrote) bleEvent(EV_CLOSE);
+  }
+
+  // Name and friends are only written in this task, so reading them here needs no lock. Like writes, they wait for
+  // the code: before that a read returns nothing.
+  void onRead(NimBLECharacteristic *c, NimBLEConnInfo &info) override {
+    bool mine = info.getConnHandle() == unlockedConn;
+    if (c == unlockChr) {
+      c->setValue((uint8_t)mine);
+    } else if (!mine) {
+      c->setValue("");
+    } else if (c == nameChr) {
+      c->setValue(myName);
+    } else if (c == friendsChr) {
+      String text;
+      for (auto &f : friends)
+        if (f.id[0]) text += (text.length() ? "\n" : "") + String(f.id) + " " + f.name;
+      c->setValue(text.c_str());
+    }
+  }
+
+  void onWrite(NimBLECharacteristic *c, NimBLEConnInfo &info) override {
+    NimBLEAttValue v = c->getValue();
+    const uint8_t *d = v.data();
+    size_t n = v.size();
+    c->setValue((uint8_t)0);  // keep neither the code nor the key in the attribute
+    if (!setupOpen) return;
+    if (c == unlockChr) {
+      char code[7];
+      snprintf(code, sizeof(code), "%06lu", (unsigned long)setupCode);
+      if (n == 6 && memcmp(d, code, 6) == 0 && wrongTries < SETUP_TRIES) {
+        unlockedConn = info.getConnHandle();
+        bleEvent(EV_UNLOCKED);
+      } else {
+        bleEvent(++wrongTries >= SETUP_TRIES ? EV_WRONG | EV_CLOSE : EV_WRONG);
+      }
+      return;
+    }
+    if (info.getConnHandle() != unlockedConn) return bleEvent(EV_LOCKED);
+    Friend parsed[MAX_FRIENDS];
+    if (c == groupChr && n == GID_LEN + 16) {
+      taskENTER_CRITICAL(&bleMux);
+      memcpy(newGroup, d, n);
+      bleEvents |= EV_GROUP;
+      taskEXIT_CRITICAL(&bleMux);
+    } else if (c == nameChr && n <= NAME_LEN && printable(d, n)) {
+      memset(myName, 0, sizeof(myName));
+      memcpy(myName, d, n);
+      bleEvent(EV_NAME);
+    } else if (c == friendsChr && parseFriends(d, n, parsed)) {
+      memcpy(friends, parsed, sizeof(friends));
+      bleEvent(EV_FRIENDS);
+    } else {
+      return bleEvent(EV_BAD);
+    }
+    wrote = true;
+  }
+} setupCallbacks;
+
+void initBle() {
+  snprintf(bleName, sizeof(bleName), "Buddy-%s", myId);
+  NimBLEDevice::init(bleName);
+  NimBLEDevice::setSecurityAuth(true, false, true);  // bonding, no MITM protection (Just Works), Secure Connections
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
+  bleServer = NimBLEDevice::createServer();
+  bleServer->setCallbacks(&setupCallbacks, false);
+  bleServer->advertiseOnDisconnect(false);  // serviceSetup() decides
+  NimBLEService *svc = bleServer->createService(SETUP_SVC);
+  const uint32_t R = NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC;
+  const uint32_t W = NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC;
+  unlockChr = svc->createCharacteristic(UNLOCK_CHR, R | W, 6);
+  groupChr = svc->createCharacteristic(GROUP_CHR, W, GID_LEN + 16);
+  nameChr = svc->createCharacteristic(NAME_CHR, R | W, NAME_LEN);
+  friendsChr = svc->createCharacteristic(FRIENDS_CHR, R | W, MAX_FRIENDS * (6 + NAME_LEN));
+  for (auto c : {unlockChr, groupChr, nameChr, friendsChr}) c->setCallbacks(&setupCallbacks);
+  bleServer->start();
+  NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+  adv->setName(bleName);
+  adv->addServiceUUID(SETUP_SVC);  // doesn't fit next to the name, so it goes in the scan response
+  adv->enableScanResponse(true);
+}
+
+// Opens the window, or keeps it open for another 2 minutes. Advertising starts in serviceSetup().
+void openSetup() {
+  if (!setupOpen) {
+    setupCode = esp_random() % 1000000;
+    taskENTER_CRITICAL(&bleMux);
+    bleEvents = 0;
+    taskEXIT_CRITICAL(&bleMux);
+    wrongTries = 0;
+    unlockedConn = BLE_HS_CONN_HANDLE_NONE;
+    wrote = false;
+    setupOpen = true;
+  }
+  setupUntil = millis() + SETUP_OPEN_MS;
+  Serial.printf("SETUP open\n");
+  drawScreen();
+}
+
+void closeSetup() {
+  if (!setupOpen) return;
+  setupOpen = false;
+  unlockedConn = BLE_HS_CONN_HANDLE_NONE;
+  NimBLEDevice::stopAdvertising();
+  for (uint16_t h : bleServer->getPeerDevices()) bleServer->disconnect(h);
+  Serial.printf("SETUP closed\n");
+  drawScreen();
+}
+
+void serviceSetup() {
+  if (!setupOpen) return;
+  uint8_t ev, group[GID_LEN + 16];
+  taskENTER_CRITICAL(&bleMux);
+  ev = bleEvents;
+  bleEvents = 0;
+  memcpy(group, newGroup, sizeof(group));
+  taskEXIT_CRITICAL(&bleMux);
+  if (ev & EV_UNLOCKED) Serial.printf("SETUP unlocked\n");
+  if (ev & EV_WRONG) Serial.printf("SETUP wrong code\n");
+  if (ev & EV_LOCKED) Serial.printf("SETUP locked\n");
+  if (ev & EV_BAD) Serial.printf("SETUP bad value\n");
+  if (ev & EV_GROUP) setGroup(group);
+  // A write during the save sets the event again, so the next pass saves the newer value.
+  if (ev & EV_NAME) prefs.putString("name", myName);
+  if (ev & EV_FRIENDS) prefs.putBytes("friends", friends, sizeof(friends));
+  if (ev & (EV_NAME | EV_FRIENDS)) {
+    printNames();
+    drawScreen();
+  }
+  if ((ev & EV_CLOSE) || (int32_t)(millis() - setupUntil) >= 0) closeSetup();
+  else if (!bleServer->getConnectedCount() && !NimBLEDevice::getAdvertising()->isAdvertising())
+    NimBLEDevice::startAdvertising();
+}
+
 void sendFindMe() {
   transmit("F " + String(myId));
   Serial.printf("FINDSENT\n");
@@ -594,7 +865,16 @@ void handleSerial(const String &line) {
   if (line == "INFO") {
     Serial.printf("ID %s\n", myId);
     printGroup();
+    printNames();
     printLast();
+  } else if (line == "SETUP on") {
+    openSetup();
+  } else if (line == "SETUP off") {
+    closeSetup();
+  } else if (line == "SETUP code") {
+    // Serial access means physical access, so printing the code here gives nothing away. For automated tests.
+    if (setupOpen) Serial.printf("SETUP code %06lu\n", (unsigned long)setupCode);
+    else Serial.printf("ERR setup closed\n");
   } else if (line == "SNIFF on" || line == "SNIFF off") {
     sniff = line == "SNIFF on";
   } else if (line.startsWith("RAWTX ")) {
@@ -606,25 +886,16 @@ void handleSerial(const String &line) {
     }
     sendFrame(frame, len);
   } else if (line.startsWith("GROUP ")) {
-    saveState();  // the old group's replay table, before it is swapped out
-    // Stored as 4 ID bytes then 16 key bytes, so the group survives a restart.
     char idHex[9], keyHex[33];
     uint8_t group[GID_LEN + 16];
     int end = 0;
-    if (line == "GROUP demo") {
-      prefs.remove("group");
-      useGroup(DEMO_GID, DEMO_KEY, true);
-    } else if (sscanf(line.c_str(), "GROUP %8s %32s%n", idHex, keyHex, &end) == 2 && end == (int)line.length() &&
-               fromHex(idHex, group, GID_LEN) && fromHex(keyHex, group + GID_LEN, 16)) {
-      prefs.putBytes("group", group, sizeof(group));
-      useGroup(group, group + GID_LEN, false);
-    } else {
+    if (line == "GROUP demo")
+      setGroup(nullptr);
+    else if (sscanf(line.c_str(), "GROUP %8s %32s%n", idHex, keyHex, &end) == 2 && end == (int)line.length() &&
+             fromHex(idHex, group, GID_LEN) && fromHex(keyHex, group + GID_LEN, 16))
+      setGroup(group);
+    else
       Serial.printf("ERR bad group\n");
-      return;
-    }
-    forgetState();
-    printGroup();
-    drawScreen();
   } else if (sscanf(line.c_str(), "SEND %u %n", &n, &textAt) == 1 && textAt > 0) {
     String text = line.substring(textAt);
     if (text.length() > MAX_TEXT) {
@@ -704,12 +975,16 @@ void setup() {
     useGroup(DEMO_GID, DEMO_KEY, true);
   printGroup();
   restoreState();
+  prefs.getString("name", myName, sizeof(myName));
+  if (prefs.getBytesLength("friends") == sizeof(friends)) prefs.getBytes("friends", friends, sizeof(friends));
+  printNames();
   printLast();
   txCtr = txCtrEnd = prefs.getUInt("ctr", 0);  // the first transmit reserves the next block
 
   radio.setDio1Action(onDio1);
   radio.startReceive();
   randomSeed(esp_random());
+  initBle();
   drawScreen();
 }
 
@@ -720,10 +995,18 @@ void serviceLocation() {
 
   // USER button. Short press: next screen, through locate, chat and each preset message.
   // Long press: send the preset on screen, or elsewhere ask the other board to flash.
+  // Holding it 3 seconds opens the setup window instead.
+  static bool setupHeld = false;
   bool down = digitalRead(BUTTON_PIN) == LOW;
   if (down && !buttonDownAt) buttonDownAt = millis() | 1;
+  if (down && !setupHeld && millis() - buttonDownAt >= SETUP_PRESS_MS) {
+    setupHeld = true;
+    openSetup();
+  }
   if (!down && buttonDownAt) {
-    if (millis() - buttonDownAt < LONG_PRESS_MS) {
+    if (setupHeld) {
+      setupHeld = false;
+    } else if (millis() - buttonDownAt < LONG_PRESS_MS) {
       if (screen == LOCATE) {
         screen = CHAT;
       } else if (screen == CHAT) {
@@ -754,7 +1037,8 @@ void serviceLocation() {
 
   double lat, lon;
   int own = ownPos(lat, lon);
-  if (own && (int32_t)(millis() - nextPosAt) >= 0) {
+  // On the demo group anyone can read positions, so only test positions go out there.
+  if ((own == 2 || (own == 1 && !demoGroup)) && (int32_t)(millis() - nextPosAt) >= 0) {
     transmit("P " + String(myId) + " " + String(lat, 6) + " " + String(lon, 6));
     nextPosAt = millis() + POS_EVERY_MS + random(0, 3000);
   }
@@ -799,6 +1083,7 @@ void loop() {
 
   serviceLocation();
   serviceOutbox();
+  serviceSetup();
   if ((peersDirty || sendersDirty) && millis() - savedAt >= SAVE_EVERY_MS) saveState();
 }
 
