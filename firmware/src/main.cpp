@@ -713,6 +713,7 @@ bool parsePresets(const uint8_t *d, size_t n, char out[MAX_PRESETS][PRESET_LEN +
 #define NAME_CHR "424f0004-ceeb-4013-a183-aeb2de5dbed2"
 #define FRIENDS_CHR "424f0005-ceeb-4013-a183-aeb2de5dbed2"
 #define PRESETS_CHR "424f0006-ceeb-4013-a183-aeb2de5dbed2"
+#define GATT_VERSION 2  // raise when characteristics are added or removed
 
 enum {
   EV_UNLOCKED = 1, EV_WRONG = 2, EV_LOCKED = 4, EV_BAD = 8, EV_GROUP = 16, EV_NAME = 32, EV_FRIENDS = 64,
@@ -867,6 +868,12 @@ void initBle() {
   presetsChr = svc->createCharacteristic(PRESETS_CHR, R | W, MAX_PRESETS * (PRESET_LEN + 1));
   for (auto c : {unlockChr, groupChr, nameChr, friendsChr, presetsChr}) c->setCallbacks(&setupCallbacks);
   bleServer->start();
+  // Phones and Macs cache the characteristics of a board they paired with. When this firmware changes them, tell
+  // paired clients once: the indication is kept for each of them and sent when it connects again.
+  if (prefs.getUChar("gattv", 1) != GATT_VERSION) {
+    bleServer->sendServiceChangedIndication();
+    prefs.putUChar("gattv", GATT_VERSION);
+  }
   NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
   adv->setName(bleName);
   adv->addServiceUUID(SETUP_SVC);  // doesn't fit next to the name, so it goes in the scan response

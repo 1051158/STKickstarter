@@ -80,11 +80,11 @@ To see it work on two boards, run `chat/.venv/bin/python demo/saved.py` (close t
 
 ## Preset messages
 
-You can send a message without the Mac app. Press the USER button briefly until the screen shows `Bericht 1/6`, then keep pressing to step through the six presets: `Waar ben je?`, `Kom naar mij`, `Wacht op mij`, `Alles goed`, `Bij de bar` and `Ga naar huis`. Hold the button for a second to send the one on screen. The screen then shows `Versturen...`, `Afgeleverd` once the other board confirms, or `Niet afgeleverd` after 4 tries.
+You can send a message without the Mac app. Press the USER button briefly until the screen shows `Bericht 1/6`, then keep pressing to step through the presets. Out of the box these are the six defaults: `Waar ben je?`, `Kom naar mij`, `Wacht op mij`, `Alles goed`, `Bij de bar` and `Ga naar huis`. The app can replace them over Bluetooth with up to 8 of your own (see [Setup over Bluetooth](#setup-over-bluetooth)). Hold the button for a second to send the one on screen. The screen then shows `Versturen...`, `Afgeleverd` once the other board confirms, or `Niet afgeleverd` after 4 tries.
 
 The other board shows the message on its chat screen. If a board is plugged into the Mac app, the message also appears in its chat pane with the usual ticks. In the Mac app, the `Presets` menu next to each message box sends the same six with one pick, and leaves whatever you were typing in the box.
 
-The presets live in `PRESETS` in `src/main.cpp`, with a copy in `PRESETS` in `chat/index.html`. Change both together, and keep each one at 13 characters or less, so it fits on one line on the board.
+The defaults live in `DEFAULT_PRESETS` in `src/main.cpp`, with a copy in `PRESETS` in `chat/index.html`. Change both together. A preset can be up to 26 characters: the board shows 13 per line, so a longer one breaks at its last space before the 13th character and goes onto a second line. Presets written over Bluetooth only change the board, not the Mac app's menu.
 
 Without GPS you can still test on a desk: type `SETPOS <lat> <lon>` in a serial monitor (or use the test position in the Mac app) to give a board a pretend position, and `SETPOS off` to go back to GPS. With one board set to `52.3731 4.8925` and the other to `52.3776 4.8925`, the boards show 500 m at 0° (north) and 180° (south).
 
@@ -122,11 +122,11 @@ Someone in range can record a packet and send it again later. The boards drop th
 
 A phone or laptop can give a board its group, its own name and the names of its friends over Bluetooth LE ([#7](https://github.com/1051158/STKickstarter/issues/7)). Setup is off by default, so the board doesn't advertise.
 
-To open the setup window, hold the USER button for 3 seconds, or send `SETUP on` over serial. The board then advertises as `Buddy-<ID>` (for example `Buddy-0E58`) for 2 minutes and shows a random 6-digit code on its screen. Over serial it prints `SETUP open`, but not the code. The client connects and writes that code to the unlock characteristic. Before that, the board ignores every write and prints `SETUP locked`. Reads of the name and friends come back empty until then too. The board takes one connection at a time, only that connection may read or write after the code, and it clears the name and friends it sent when the client disconnects. After three wrong codes the window closes.
+To open the setup window, hold the USER button for 3 seconds, or send `SETUP on` over serial. The board then advertises as `Buddy-<ID>` (for example `Buddy-0E58`) for 2 minutes and shows a random 6-digit code on its screen. Over serial it prints `SETUP open`, but not the code. The client connects and writes that code to the unlock characteristic. Before that, the board ignores every write and prints `SETUP locked`. Reads of the name and friends come back empty until then too. The board takes one connection at a time and drops a second one right away, only that connection may read or write after the code, and it clears the name, friends and presets it sent when the client disconnects. (The framework's own config allows 3 connections and overrides a build flag, so the limit is kept in the firmware itself.) After three wrong codes the window closes.
 
 The window closes, and the board prints `SETUP closed`, when:
 
-- the client disconnects after a write was accepted,
+- the client that entered the code disconnects after a write was accepted,
 - the 2 minutes are up,
 - a client wrote three wrong codes,
 - `SETUP off` comes in over serial.
@@ -142,12 +142,15 @@ All characteristics need an encrypted link. The client pairs with LE Secure Conn
 | Group | `424f0003-ceeb-4013-a183-aeb2de5dbed2` | write only | 20 bytes: the 4-byte group ID, then the 16-byte AES key. The demo group's own ID and key go back to the demo group |
 | Name | `424f0004-ceeb-4013-a183-aeb2de5dbed2` | read, write | The board's own name, 0 to 12 printable ASCII characters. Empty clears it |
 | Friends | `424f0005-ceeb-4013-a183-aeb2de5dbed2` | read, write | Up to 8 lines joined by a newline, each a board ID (4 hex characters), a space and a name of 1 to 12 printable ASCII characters, for example `A740 Bram`. Empty clears the list |
+| Presets | `424f0006-ceeb-4013-a183-aeb2de5dbed2` | read, write | 1 to 8 lines joined by a newline, each 1 to 26 printable ASCII characters. Empty brings back the six defaults |
 
-A group write works exactly like the serial `GROUP` command, through the same function: it is stored, the board forgets the other boards' positions and the last message, and it prints `GROUP <id>`. The key can't be read back over Bluetooth and never appears on serial. A write with the wrong length or with characters outside printable ASCII is ignored, and the board prints `SETUP bad value`. Name and friends are saved in flash right away and printed as `NAME <name>` and `FRIEND <id> <name>` lines, also after `INFO`. Radio packets and the other serial lines keep using board IDs.
+A group write works exactly like the serial `GROUP` command, through the same function: it is stored, the board forgets the other boards' positions and the last message, and it prints `GROUP <id>`. The key can't be read back over Bluetooth and never appears on serial. A write with the wrong length or with characters outside printable ASCII is ignored, and the board prints `SETUP bad value`. Name, friends and presets are saved in flash right away and printed as `NAME <name>`, `FRIEND <id> <name>` and `PRESETTEXT <number> <text>` lines, also after `INFO`. Radio packets and the other serial lines keep using board IDs.
 
 For automated tests, `SETUP code` prints `SETUP code <6 digits>` while the window is open. Anyone with the serial port has the board in their hands anyway, so this gives nothing away that the screen doesn't.
 
-To see it work on two boards, run `chat/.venv/bin/python demo/setup.py` from Terminal.app or iTerm, with both boards plugged in and the Mac app closed. First install its Bluetooth library with `chat/.venv/bin/pip install bleak`, and allow the terminal app under System Settings > Privacy & Security > Bluetooth. Without that permission macOS stops Python as soon as it touches Bluetooth. The demo checks that a closed board doesn't advertise, that a wrong code is refused, sets up both boards with a new random group, a name and each other as friend, checks that the group can't be read, restarts both boards, sends a message in the new group and cleans up back to the demo group with no name or friends.
+To see it work on two boards, run `chat/.venv/bin/python demo/setup.py` from Terminal.app or iTerm, with both boards plugged in and the Mac app closed. First install its Bluetooth library with `chat/.venv/bin/pip install bleak`, and allow the terminal app under System Settings > Privacy & Security > Bluetooth. Without that permission macOS stops Python as soon as it touches Bluetooth. The demo checks that a closed board doesn't advertise, that a wrong code is refused, sets up both boards with a new random group, a name and each other as friend, checks that the group can't be read, restarts both boards, sends a message in the new group and cleans up back to the demo group with no name or friends. It also writes four presets to one board (after one that is too long, which the board must refuse) and checks that they survive the restart, while the other board keeps the defaults.
+
+A Mac or phone that paired with a board remembers its list of characteristics. When a firmware update adds one, as this one adds Presets, the board sends a Service Changed indication once, but macOS kept its old list in testing. Then remove the board under System Settings > Bluetooth (Forget This Device) and pair again.
 
 What this doesn't cover:
 
