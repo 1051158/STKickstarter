@@ -31,11 +31,12 @@ This opens http://localhost:8082. Saving a file updates the page without a full 
 
 ### Live version
 
-The test version runs at https://stkickstarter.expo.app on EAS Hosting, against the hosted Supabase project `stkickstarter`. To publish a new version, run `npm run deploy` in `frontend/` (you need to be logged in with `npx eas-cli login`). New migrations aren't applied to the hosted database automatically yet, so apply them before deploying code that needs them. From the repo root:
+The test version runs at https://stkickstarter.expo.app on EAS Hosting, against the hosted Supabase project `stkickstarter`. To publish a new version, run `npm run deploy` in `frontend/` (you need to be logged in with `npx eas-cli login`). New migrations are applied to the hosted database automatically when a PR that changes `supabase/migrations/` merges to `main` (the `Supabase migrations` workflow, which also runs the database tests on every PR that touches `supabase/`). Wait for that run to finish before deploying code that needs the new migrations. The workflow uses the `SUPABASE_ACCESS_TOKEN` repository secret.
+
+If the workflow fails, or to apply migrations by hand, run from the repo root:
 
 ```sh
-supabase link --project-ref mgennpgusxvqywzublhc
-supabase db push --remote
+supabase db push --remote=mgennpgusxvqywzublhc
 ```
 
-The CLI needs an access token from https://supabase.com/dashboard/account/tokens, through `supabase login` or in `SUPABASE_ACCESS_TOKEN`. Keep the `--remote`: without it, `db push` and the other database commands act on the local stack.
+The CLI needs an access token from https://supabase.com/dashboard/account/tokens, through `supabase login` or in `SUPABASE_ACCESS_TOKEN`. Keep the `--remote`: without it, `db push` and the other database commands act on the local stack. You can also rerun the workflow from the Actions tab (`Run workflow`).
