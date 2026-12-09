@@ -1,0 +1,96 @@
+#pragma once
+/*
+ * The board's "brain": LoRa chat, groups, GPS positions, find-me, preset
+ * messages and Bluetooth setup for the phone app. The UI only talks to these
+ * functions; it never touches the radio or Bluetooth itself.
+ *
+ *   core_lora.cpp  the real thing (Heltec Wireless Tracker: SX1262 + UC6580).
+ *                  This is the existing STKickstarter firmware, with the
+ *                  built-in-screen drawing replaced by this interface.
+ *   core_stub.cpp  pretend data, so the UI also runs on a board without radio
+ *                  or GPS (ESP32 DevKit).
+ *
+ * Call everything from loop()/LVGL (one thread). core_revision() changes
+ * whenever something the UI shows has changed.
+ */
+#include <stdint.h>
+
+#define CORE_NAME_LEN    12   // board name, printable ASCII (same limit as the app)
+#define CORE_MAX_PRESETS  8
+#define CORE_PRESET_LEN  26
+#define CORE_MAX_TEXT   180
+#define CORE_PIN_LEN      7   // "RVV-MVG"
+
+void     core_begin();          // after Serial.begin()
+void     core_loop();           // every loop()
+uint32_t core_revision();
+
+/* ---- this board ---- */
+const char *core_id();                        // "0E58", from the chip
+const char *core_ble_name();                  // "Buddy-0E58"
+const char *core_name();                      // "" until set
+void        core_set_name(const char *name);  // also what the app writes over Bluetooth
+
+/* ---- group ---- */
+bool        core_demo_group();                // true until a real group is set
+void        core_group_id_hex(char out[9]);
+const char *core_group_label();               // name typed on this board, "" if set by the app
+const char *core_group_pin();                 // PIN typed on this board, "" if set by the app
+/* Join or create a group from a name + PIN typed on the board. Every board
+ * that types the same name and PIN ends up in the same encrypted group. */
+void        core_group_join(const char *name, const char *pin);
+void        core_group_create(const char *name, char pin_out[CORE_PIN_LEN + 1]);
+void        core_group_leave();               // back to the demo group
+
+/* Friends: names the app gave to other boards' IDs */
+int         core_friend_count();
+const char *core_friend_name(int i);
+const char *core_friend_id(int i);         // board ID ("0E58") of friend i
+const char *core_name_of(const char *id);     // friend name, or the ID itself
+
+/* ---- other boards: positions ---- */
+struct CorePeer {
+  char   id[5];
+  char   name[CORE_NAME_LEN + 1];
+  bool   has_distance;    // false without an own position
+  double distance_m;
+  double bearing_deg;     // 0 = north
+  long   age_s;           // -1: saved before a restart
+  float  rssi, snr;
+};
+int  core_peers(CorePeer *out, int max);      // newest first
+
+struct CoreGps {
+  int    fix;             // 0 none, 1 GPS, 2 test position (SETPOS)
+  int    sats;
+  bool   walking;         // faster than 2 km/h: course is reliable
+  double course_deg;
+};
+void core_gps(CoreGps *out);
+void core_find_me();                           // make the other boards flash
+bool core_flashing(char from_name[CORE_NAME_LEN + 1]);  // someone is looking for you
+
+/* ---- preset messages ---- */
+int         core_preset_count();
+const char *core_preset(int i);
+void        core_preset_set(int i, const char *text);   // i == count adds one
+void        core_preset_delete(int i);
+
+/* ---- messages ---- */
+enum class SendState : uint8_t { None, Sending, Delivered, Failed, QueueFull };
+bool        core_send(const char *text);      // queue a message to the group
+SendState   core_send_state();                // of the last message sent from the board
+const char *core_send_text();
+const char *core_last_from();                 // name (or ID) of the last message received
+const char *core_last_text();
+uint32_t    core_received_count();
+bool        core_take_incoming();             // true once per new incoming message
+
+/* ---- Bluetooth setup with the phone app ---- */
+bool     core_setup_open();
+uint32_t core_setup_code();                   // 6 digits shown on screen
+uint32_t core_setup_seconds_left();
+bool     core_setup_client();                 // a phone is connected right now
+void     core_setup_start();                  // same as holding USER for 3 s
+void     core_setup_stop();
+bool     core_take_setup_done();              // true once after the app wrote its settings
