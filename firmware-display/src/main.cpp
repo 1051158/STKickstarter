@@ -25,6 +25,7 @@
 #include "core/core.h"
 #include "app/settings.h"
 #include "ui/ui.h"
+#include "hal/builtin_screen.h"
 
 static constexpr uint32_t SETUP_HOLD_MS = 3000;    // phone pairing (the core does this on the Tracker)
 static constexpr uint32_t RESET_HOLD_MS = 10000;   // screen settings + touch calibration
@@ -64,6 +65,11 @@ void setup() {
   delay(300);
   board_init();
 
+#ifdef BUILTIN_SCREEN
+  core_begin();
+  builtin_screen_begin();
+  return;
+#endif
   lv_init();
   lv_tick_set_cb(tick_cb);
   display_init();      // runs touch calibration on first boot
@@ -78,6 +84,11 @@ void setup() {
 void loop() {
   check_button();
   core_loop();
+#ifdef BUILTIN_SCREEN
+  builtin_screen_loop();
+  delay(5);
+  return;
+#endif
   heading_loop();
   const uint32_t idle_ms = lv_timer_handler();
   delay(idle_ms > 5 ? 5 : (idle_ms == 0 ? 1 : idle_ms));

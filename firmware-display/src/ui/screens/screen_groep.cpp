@@ -90,9 +90,9 @@ void screen_groep(lv_obj_t *c) {
     }
     th_button(col, 0, 0, W, "Groep verlaten", leave, nullptr);
   } else {
-    // the built-in demo group (serial "GROUP demo", ID DE300001): chat works,
-    // but its key is public, so the boards don't send their location in it
-    small(col, "Nu: demo-groep. Chatten kan, locatie op het Kompas niet.");
+    // the built-in demo group (serial "GROUP demo", ID DE300001): chat and location
+    // work, but its key is public, so anyone with a board can read along
+    small(col, "Nu: demo-groep. Iedereen met een board kan meelezen.");
     small(col, "Maak een groep of doe mee:");
     th_field(col, 0, 0, W, in_name, "Groepsnaam", name_tap, nullptr);
     th_field(col, 0, 0, W, in_pin, "PIN", pin_tap, nullptr);

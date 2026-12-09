@@ -10,6 +10,7 @@ The radio protocol, encryption, replay protection, Bluetooth setup (`Buddy-XXXX`
 | PlatformIO env | Board | What runs |
 |---|---|---|
 | `heltec_tracker` (default) | Heltec Wireless Tracker V1.1 (PCB "HTIT-Tracker V1.2") | Everything |
+| `heltec_tracker_builtin` | Heltec Wireless Tracker without the touch screen | Everything except the touch UI. The built-in 0.96" screen shows the GPS status (fix, satellites, HDOP), the board ID and the last friend heard. For testing GPS with a bare board |
 | `esp32dev` | ESP32 DevKit | Screen only, with pretend LoRa data (two fake friends), for UI work |
 
 ## Pinout – Heltec Wireless Tracker
@@ -81,6 +82,14 @@ LoRa only sends to the whole group, so Berichten is the group chat, like the "Be
 A group set by the phone app and a group typed on the screen are different groups, even with the same name. To mix phones and typed groups, let the web app use the same SHA-256 formula.
 
 **Hold USER 10 s:** redo the touch calibration and reset your colour. Name, group, presets and the radio's frame counter stay. The counter must never go back, or other boards drop your messages as replays.
+
+## GPS between buildings
+
+When the UC6580 GNSS chip first sends data, the firmware tells it to use every satellite system it has (GPS, Galileo, BeiDou, GLONASS, SBAS, QZSS) on both L1 and L5 (`GNSS_CONFIG` in `core_lora.cpp`). The chip restarts to apply that, so the first fix comes a few seconds later. L5 only helps if the antenna also receives it.
+
+Boards also send their real position on the demo group (`DE300001`), so two boards can be tested without setting up a group. The demo key is public: anyone with a board can read those positions. Set up your own group for real use.
+
+A fix with an HDOP above `MAX_HDOP` (5) is skipped, because buildings then block most of the sky and the position jumps. The last good fix stands in for up to `KEEP_FIX_MS` (20 s). After that the board has no position until a good fix comes in. Both values are a first guess: tune them with two boards in a narrow street.
 
 ## Magnetometer (later)
 

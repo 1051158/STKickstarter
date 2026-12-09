@@ -145,6 +145,7 @@ void core_gps(CoreGps *out) {
   out->sats = 0;
   out->walking = false;
   out->course_deg = 0;
+  out->hdop = 0;
 }
 void core_find_me() { Serial.println("FINDSENT (simulated)"); }
 bool core_flashing(char from_name[CORE_NAME_LEN + 1]) {
