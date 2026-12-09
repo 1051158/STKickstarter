@@ -86,6 +86,11 @@
 #define PEER_STALE_S 120
 #define NEARBY_M 15          // GNSS error is a few metres: below this an arrow misleads
 #define WALKING_KMH 2.0      // above this, GNSS course tells which way the user faces
+#define MAX_HDOP 5.0         // fixes with worse satellite geometry (often between buildings) are skipped
+#define KEEP_FIX_MS 20000    // how long the last good fix stands in for skipped ones
+// UC6580: GPS L1+L5, BeiDou B1I+B2a, GLONASS, Galileo E1+E5a, SBAS and QZSS (same setting as Meshtastic).
+// More satellites help in narrow streets, and L5/E5a suffer less from signals bouncing off buildings.
+#define GNSS_CONFIG "$CFGSYS,h35155\r\n"
 #define FLASH_MS 10000
 #define LONG_PRESS_MS 800
 #define MAX_PEERS 8
@@ -171,6 +176,8 @@ uint32_t savedAt = 0;
 
 bool simPos = false;  // test position from SETPOS, for indoor testing
 double simLat = 0, simLon = 0;
+double fixLat = 0, fixLon = 0;  // last GNSS fix with HDOP <= MAX_HDOP
+uint32_t fixAt = 0;             // when it came in, 0 = none yet
 unsigned presetCount = 0;      // messages sent from the board, for numbering
 unsigned presetN = 0;          // number of the last message sent from the board
 SendState sendState = SendState::None;
@@ -217,9 +224,14 @@ int ownPos(double &lat, double &lon) {
     lon = simLon;
     return 2;
   }
-  if (gps.location.isValid() && gps.location.age() < 5000) {
-    lat = gps.location.lat();
-    lon = gps.location.lng();
+  if (gps.location.isValid() && gps.location.age() < 5000 && gps.hdop.isValid() && gps.hdop.hdop() <= MAX_HDOP) {
+    fixLat = gps.location.lat();
+    fixLon = gps.location.lng();
+    fixAt = millis() | 1;
+  }
+  if (fixAt && (int32_t)(millis() - fixAt) < KEEP_FIX_MS) {  // signed: fixAt can be 1 ms ahead (| 1)
+    lat = fixLat;
+    lon = fixLon;
     return 1;
   }
   return 0;
@@ -993,6 +1005,12 @@ void serviceOutbox();
 
 void serviceLocation() {
   while (gnssSerial.available()) gps.encode(gnssSerial.read());
+  // Configure the GNSS chip once it talks, so it has finished starting up. It restarts itself to apply this.
+  static bool gnssConfigured = false;
+  if (!gnssConfigured && gps.charsProcessed() > 0) {
+    gnssSerial.print(GNSS_CONFIG);
+    gnssConfigured = true;
+  }
 
   // USER button: holding it 3 seconds opens the Bluetooth setup window (the app tells users to do this).
   // Short presses do nothing now: the touch screen has the screens and the send buttons.
@@ -1016,8 +1034,8 @@ void serviceLocation() {
 
   double lat, lon;
   int own = ownPos(lat, lon);
-  // On the demo group anyone can read positions, so only test positions go out there.
-  if ((own == 2 || (own == 1 && !demoGroup)) && (int32_t)(millis() - nextPosAt) >= 0) {
+  // Real positions also go out on the demo group, for testing. Its key is public: anyone can read them there.
+  if (own && (int32_t)(millis() - nextPosAt) >= 0) {
     transmit("P " + String(myId) + " " + String(lat, 6) + " " + String(lon, 6));
     nextPosAt = millis() + POS_EVERY_MS + random(0, 3000);
   }
@@ -1209,6 +1227,7 @@ void core_gps(CoreGps *out) {
   out->sats = gps.satellites.isValid() ? gps.satellites.value() : 0;
   out->walking = out->fix == 1 && gps.speed.isValid() && gps.speed.kmph() > WALKING_KMH && gps.course.isValid();
   out->course_deg = out->walking ? gps.course.deg() : 0;
+  out->hdop = gps.hdop.isValid() ? gps.hdop.hdop() : 0;
 }
 
 void core_find_me() { sendFindMe(); }

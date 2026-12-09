@@ -65,6 +65,7 @@ struct CoreGps {
   int    sats;
   bool   walking;         // faster than 2 km/h: course is reliable
   double course_deg;
+  float  hdop;            // 0: unknown
 };
 void core_gps(CoreGps *out);
 void core_find_me();                           // make the other boards flash
