@@ -18,6 +18,12 @@ void display_set_brightness(uint8_t level);
 /* Forget the stored touch calibration (asked again on next boot). */
 void display_forget_calibration();
 
+/* Every loop(): runs the touch calibration once the first tap asked for it. */
+void display_loop();
+
+/* A start-up step on Serial and on the built-in screen (Tracker). */
+void display_builtin_step(const char *text);
+
 /* Screen test without LVGL (env heltec_tracker_display_test). */
 void display_test_begin();
 void display_test_loop();

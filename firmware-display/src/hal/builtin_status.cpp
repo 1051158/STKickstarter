@@ -15,13 +15,18 @@ static const char *compass_point(double deg) {
 
 void builtin_status_begin() {
   lgfx::LGFX_Device *d = display_builtin();
-  if (!d) return;
+  if (!d) {
+    Serial.println("# status: no built-in screen");
+    return;
+  }
   frame = new LGFX_Sprite(d);
   frame->setColorDepth(16);
   if (!frame->createSprite(d->width(), d->height())) {   // 160 x 80
     delete frame;
     frame = nullptr;
   }
+  Serial.printf("# status: %dx%d frame %s, free heap %u\n", (int)d->width(), (int)d->height(),
+                frame ? "ok" : "FAILED (no memory)", (unsigned)ESP.getFreeHeap());
 }
 
 void builtin_status_loop() {
@@ -70,4 +75,7 @@ void builtin_status_loop() {
     else s.printf("%.1fkm %s", p.distance_m / 1000, compass_point(p.bearing_deg));
   }
   s.pushSprite(0, 0);
+  static bool first = true;
+  if (first) Serial.println("# status: first frame drawn");
+  first = false;
 }

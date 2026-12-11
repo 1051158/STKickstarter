@@ -75,6 +75,9 @@ void loop() { display_test_loop(); }
 #else
 void setup() {
   Serial.begin(115200);
+#if ARDUINO_USB_CDC_ON_BOOT
+  Serial.setTxTimeoutMs(0);   // USB: never wait for a computer that isn't listening
+#endif
   delay(300);
   board_init();
 
@@ -86,13 +89,18 @@ void setup() {
   lv_init();
   lv_tick_set_cb(tick_cb);
   display_init();      // runs touch calibration on first boot
+  display_builtin_step("1 scherm ok, radio+gps...");
 
   core_begin();        // radio, GPS, Bluetooth, stored group/name/presets
+  display_builtin_step("2 radio+gps ok");
   heading_begin();     // magnetometer, if there is one (after core: it shares the I2C bus)
+  display_builtin_step("3 status...");
   builtin_status_begin();   // GPS status on the built-in 0.96" screen (Tracker)
+  display_builtin_step("4 app...");
   settings_load();     // after the core: the name lives there
   Serial.printf("# main: %s, user '%s'\n", BOARD_NAME, userName.c_str());
   ui_init();
+  display_builtin_step("5 klaar");
 }
 
 void loop() {
@@ -106,6 +114,7 @@ void loop() {
   heading_loop();
   const uint32_t idle_ms = lv_timer_handler();
   builtin_status_loop();
+  display_loop();
   delay(idle_ms > 5 ? 5 : (idle_ms == 0 ? 1 : idle_ms));
 }
 #endif  // DISPLAY_TEST

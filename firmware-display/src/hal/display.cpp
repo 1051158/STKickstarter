@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <Preferences.h>
+#include <esp_system.h>   // esp_reset_reason()
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
 #include "display.h"
@@ -164,7 +165,21 @@ static LGFX_Builtin builtin;
 static bool builtin_ok = false;
 
 lgfx::LGFX_Device *display_builtin() { return builtin_ok ? &builtin : nullptr; }
+
+/* Start-up steps on the built-in screen, so a board that hangs or restarts
+ * shows where (Serial over USB is lost when the board restarts). */
+static int step_y = 14;
+void display_builtin_step(const char *text) {
+  if (builtin_ok) {   // screen first: it works even when Serial doesn't
+    builtin.setTextColor(TFT_WHITE, TFT_BLACK);
+    builtin.drawString(text, 4, step_y);
+    step_y += 10;
+    if (step_y > builtin.height() - 10) step_y = 14;
+  }
+  Serial.printf("# boot: %s\n", text);
+}
 #else
+void display_builtin_step(const char *text) { Serial.printf("# boot: %s\n", text); }
 lgfx::LGFX_Device *display_builtin() { return nullptr; }
 #endif
 
@@ -190,7 +205,25 @@ static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
  *      a key on the keyboard can't change under your finger
  *   3. drag: once you move further, the position follows (smoothed)
  *   4. release: only after TOUCH_RELEASE_MS without contact */
+static bool cal_needed = false;      // no calibration saved yet
+static volatile bool cal_requested = false;   // a firm tap came in: calibrate in display_loop()
+static lv_obj_t *cal_hint;           // "tap to calibrate" on top of the app
+
 static void touch_cb(lv_indev_t *, lv_indev_data_t *data) {
+  if (cal_needed) {
+    // Uncalibrated touches would land in the wrong place: ignore them, and
+    // start the calibration on the first firm tap (3 readings in a row).
+    static int hits = 0;
+    uint16_t rx = 0, ry = 0;
+    const bool touch = tft.getTouchRaw(&rx, &ry) && rx > 100 && rx < 4000 && ry > 100 && ry < 4000;
+    hits = touch ? hits + 1 : 0;
+    if (hits >= 3 && !cal_requested) {
+      cal_requested = true;
+      Serial.println("# touch: tap seen - starting calibration");
+    }
+    data->state = LV_INDEV_STATE_RELEASED;
+    return;
+  }
   static int32_t last_x = 0, last_y = 0;
   static int32_t sx = 0, sy = 0;          // smoothed position while dragging, x256
   static int32_t ax[TOUCH_SETTLE], ay[TOUCH_SETTLE];
@@ -289,6 +322,8 @@ static void pen_task(void *) {
 #endif
 
 static void calibrate(bool force) {
+  /* force = false: use the saved calibration, or mark it as needed.
+   * force = true:  run the calibration now (blocks until all 4 arrows are tapped). */
   uint16_t cal[8];
   Preferences p;
   p.begin("touchcal", false);
@@ -301,8 +336,20 @@ static void calibrate(bool force) {
     tft.setTextDatum(middle_center);
     tft.setFont(&fonts::Font0);
     tft.drawString("Touch calibration", DISPLAY_W / 2, DISPLAY_H / 2 - 12);
-    tft.drawString("Tap the arrow", DISPLAY_W / 2, DISPLAY_H / 2 + 2);
-    tft.drawString("in each corner", DISPLAY_W / 2, DISPLAY_H / 2 + 14);
+    tft.drawString("Tik op het scherm", DISPLAY_W / 2, DISPLAY_H / 2 + 2);
+    tft.drawString("om te beginnen", DISPLAY_W / 2, DISPLAY_H / 2 + 14);
+    if (!force) {
+      // No calibration yet: don't wait here (a board without a touch screen
+      // would hang). The board starts normally; the first firm tap on the
+      // touch screen starts the calibration (see touch_cb / display_loop).
+      cal_needed = true;
+      p.end();
+      Serial.println("# touch: no calibration yet - tap the touch screen to calibrate");
+      return;
+    }
+    tft.fillScreen(TFT_BLACK);
+    tft.drawString("Tap the arrow", DISPLAY_W / 2, DISPLAY_H / 2 - 6);
+    tft.drawString("in each corner", DISPLAY_W / 2, DISPLAY_H / 2 + 6);
 #if TOUCH_LOG
     Serial.println("# touch: calibration - tap the tip of the arrow in each corner (with a nail or stylus)");
     pen_watch = true;
@@ -330,7 +377,6 @@ void display_init() {
   tft.setRotation(0);  // portrait 128x160
   tft.setBrightness(200);
   tft.fillScreen(TFT_BLACK);
-  calibrate(false);
 
 #if defined(BOARD_HELTEC_TRACKER) && BUILTIN_STATUS
   builtin.attach(tft.bus());   // second screen on the same bus
@@ -342,10 +388,22 @@ void display_init() {
     builtin.fillScreen(TFT_BLACK);
     builtin.drawRect(0, 0, builtin.width(), builtin.height(), TFT_WHITE);
     builtin.setTextColor(TFT_WHITE);
-    builtin.drawString("status scherm", 4, 4);
+    // why did the board (re)start? "panic"/"watchdog" = it crashed before
+    static const char *const REASONS[] = {"?", "aan", "extern", "software", "PANIC", "INT WATCHDOG",
+                                          "TASK WATCHDOG", "WATCHDOG", "deepsleep", "brownout", "sdio",
+                                          "usb", "jtag", "efuse", "glitch", "lockup"};
+    const int r = (int)esp_reset_reason();
+    char buf[40];
+    snprintf(buf, sizeof(buf), "start: %s (%d)", r >= 0 && r <= 15 ? REASONS[r] : "?", r);
+    builtin.drawString(buf, 4, 4);
   }
+  display_builtin_step("0 schermen ok");
   Serial.printf("# display: built-in status screen %s\n", builtin_ok ? "on" : "FAILED");
 #endif
+
+  calibrate(false);   // never waits: without a calibration the first tap starts it
+  display_builtin_step("0b touch ok, lvgl...");
+
 
   lv_display_t *disp = lv_display_create(DISPLAY_W, DISPLAY_H);
   lv_display_set_flush_cb(disp, flush_cb);
@@ -356,9 +414,39 @@ void display_init() {
   lv_indev_set_read_cb(indev, touch_cb);
   lv_timer_set_period(lv_indev_get_read_timer(indev), 15);
   lv_indev_set_scroll_limit(indev, 8);   // a shaky press is still a tap, not a scroll
+
+  if (cal_needed) {   // tell the user why taps do nothing yet
+    cal_hint = lv_label_create(lv_layer_top());
+    lv_label_set_text(cal_hint, "Tik op het scherm om\nde touch te kalibreren");
+    lv_obj_set_style_text_font(cal_hint, &lv_font_montserrat_8, 0);
+    lv_obj_set_style_text_color(cal_hint, lv_color_white(), 0);
+    lv_obj_set_style_text_align(cal_hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_bg_color(cal_hint, lv_color_hex(0x133253), 0);
+    lv_obj_set_style_bg_opa(cal_hint, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(cal_hint, 4, 0);
+    lv_obj_set_style_radius(cal_hint, 6, 0);
+    lv_obj_align(cal_hint, LV_ALIGN_BOTTOM_MID, 0, -4);
+  }
 }
 
 void display_set_brightness(uint8_t level) { tft.setBrightness(level); }
+
+void display_loop() {
+  if (!cal_requested) return;
+  // wait until the finger is off the screen, then calibrate (blocking; the user is there)
+  uint16_t x, y;
+  while (tft.getTouchRaw(&x, &y)) delay(20);
+  delay(200);
+  if (cal_hint) {
+    lv_obj_delete(cal_hint);
+    cal_hint = nullptr;
+  }
+  calibrate(true);
+  cal_needed = false;
+  cal_requested = false;
+  lv_obj_invalidate(lv_screen_active());   // draw the app again over the calibration screen
+  lv_obj_invalidate(lv_layer_top());
+}
 
 void display_forget_calibration() {
   Preferences p;
