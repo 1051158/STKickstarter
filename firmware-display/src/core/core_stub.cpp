@@ -197,6 +197,7 @@ const char *core_send_text() { return send_text; }
 const char *core_last_from() { return last_from; }
 const char *core_last_text() { return last_text; }
 uint32_t core_received_count() { return recv_count; }
+bool core_take_sent_elsewhere() { return false; }
 bool core_take_incoming() {
   bool r = incoming;
   incoming = false;

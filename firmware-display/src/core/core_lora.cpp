@@ -11,7 +11,7 @@
 // Each board shares its GNSS position; the screen shows distance and an arrow to the other board.
 // Pins from Meshtastic variants/esp32s3/heltec_wireless_tracker/variant.h.
 //
-// Serial, host to board:  INFO | SEND <n> <text> | READ <from> <n> | GROUP <id hex8> <key hex32> | GROUP demo
+// Serial, host to board:  INFO | TEST [text] (message on the demo group) | SEND <n> <text> | READ <from> <n> | GROUP <id hex8> <key hex32> | GROUP demo
 // Serial, board to host:  ID <id> | SENT <n> | DELIVERED <n> <rssi> <snr> | FAILED <n>
 //                         MSG <from> <n> <rssi> <snr> <text> | READ <from> <n> | ERR <text> | LAST <from> <text>
 //                         PRESET <n> <text>: the user sent a preset message with the button
@@ -183,6 +183,7 @@ unsigned presetN = 0;          // number of the last message sent from the board
 SendState sendState = SendState::None;
 char sendText[MAX_TEXT + 1] = "";
 bool incoming = false;         // a new message arrived (the UI shows it once)
+bool sentElsewhere = false;    // TEST on serial sent a message: the UI adds it to the chat
 bool setupDone = false;        // the app wrote its settings and closed setup
 bool radioOk = true;
 volatile uint32_t revision = 0;
@@ -871,6 +872,10 @@ void handleSerial(const String &line) {
   int textAt = 0;
   if (line == "INFO") {
     Serial.printf("ID %s\n", myId);
+    // is the GNSS chip talking at all? 0 chars = no power or no UART; bad sentences = wrong baud rate
+    Serial.printf("GNSS %lu chars, %lu sentences ok, %lu bad, %d sats\n", (unsigned long)gps.charsProcessed(),
+                  (unsigned long)gps.passedChecksum(), (unsigned long)gps.failedChecksum(),
+                  gps.satellites.isValid() ? (int)gps.satellites.value() : -1);
     printGroup();
     printNames();
     printLast();
@@ -895,6 +900,20 @@ void handleSerial(const String &line) {
       return;
     }
     sendFrame(frame, len);
+  } else if (line == "TEST" || line.startsWith("TEST ")) {
+    // Test message to the demo group: switches to the demo group, sends the text (or "Test van <ID>")
+    // like a message typed on the board, so it also shows in Berichten. Other boards on the demo group
+    // show it, and this board prints DELIVERED/FAILED for it.
+    if (!demoGroup) setGroup(nullptr);
+    String text = line.length() > 5 ? line.substring(5) : String("Test van ") + myId;
+    text.trim();
+    if (!text.length()) text = String("Test van ") + myId;
+    if (sendOwn(text.c_str())) {
+      sentElsewhere = true;
+      Serial.printf("TEST sent on the demo group: %s\n", text.c_str());
+    } else {
+      Serial.printf("ERR outbox full, try again\n");
+    }
   } else if (line.startsWith("GROUP ")) {
     char idHex[9], keyHex[33];
     uint8_t group[GID_LEN + 16];
@@ -1281,6 +1300,12 @@ const char *core_send_text() { return sendText; }
 const char *core_last_from() { return lastFrom[0] == '-' ? "" : nameOf(lastFrom); }
 const char *core_last_text() { return lastText.c_str(); }
 uint32_t core_received_count() { return recvCount; }
+
+bool core_take_sent_elsewhere() {
+  bool r = sentElsewhere;
+  sentElsewhere = false;
+  return r;
+}
 
 bool core_take_incoming() {
   bool r = incoming;

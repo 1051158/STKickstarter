@@ -17,3 +17,7 @@ void display_set_brightness(uint8_t level);
 
 /* Forget the stored touch calibration (asked again on next boot). */
 void display_forget_calibration();
+
+/* Screen test without LVGL (env heltec_tracker_display_test). */
+void display_test_begin();
+void display_test_loop();

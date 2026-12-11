@@ -1,0 +1,73 @@
+#include <Arduino.h>
+#define LGFX_USE_V1
+#include <LovyanGFX.hpp>
+#include "builtin_status.h"
+#include "core/core.h"
+
+lgfx::LGFX_Device *display_builtin();   // hal/display.cpp: nullptr when there is none
+
+static LGFX_Sprite *frame;   // drawn off-screen, then sent at once: no flicker
+
+static const char *compass_point(double deg) {
+  static const char *names[] = {"N", "NO", "O", "ZO", "Z", "ZW", "W", "NW"};
+  return names[(int)((deg + 22.5) / 45) % 8];
+}
+
+void builtin_status_begin() {
+  lgfx::LGFX_Device *d = display_builtin();
+  if (!d) return;
+  frame = new LGFX_Sprite(d);
+  frame->setColorDepth(16);
+  if (!frame->createSprite(d->width(), d->height())) {   // 160 x 80
+    delete frame;
+    frame = nullptr;
+  }
+}
+
+void builtin_status_loop() {
+  lgfx::LGFX_Device *d = display_builtin();
+  if (!d || !frame) return;
+  static uint32_t next_at = 0;
+  if ((int32_t)(millis() - next_at) < 0) return;
+  next_at = millis() + 1000;
+
+  CoreGps g;
+  core_gps(&g);
+  CorePeer p;
+  const bool has_peer = core_peers(&p, 1) > 0;
+  char hex[9];
+  core_group_id_hex(hex);
+
+  LGFX_Sprite &s = *frame;
+  s.fillScreen(TFT_BLACK);
+  s.drawRect(0, 0, s.width(), s.height(), 0x39E7);   // grey edge: all of it visible = offsets right
+  s.setTextSize(1);
+  s.setFont(&fonts::Font0);   // 6 x 8 px
+
+  s.setCursor(3, 3);
+  s.setTextColor(g.fix ? TFT_GREEN : TFT_YELLOW);
+  if (g.fix == 2) s.print("GPS test (SETPOS)");
+  else s.printf("GPS %s  %d sat", g.fix ? "fix" : "zoekt", g.sats);
+
+  s.setTextColor(TFT_WHITE);
+  s.setCursor(3, 15);
+  if (g.hdop > 0) s.printf("HDOP %.1f %s", g.hdop, g.hdop <= 2 ? "goed" : g.hdop <= 5 ? "matig" : "slecht");
+  else s.print("HDOP -");
+  s.setCursor(3, 27);
+  s.printf("ID %s  %s", core_id(), core_demo_group() ? "demo" : hex);
+
+  s.setCursor(3, 47);
+  s.setTextColor(TFT_CYAN);
+  if (!has_peer) {
+    s.print("geen vriend gehoord");
+  } else {
+    s.print(p.name[0] ? p.name : p.id);
+    if (p.age_s >= 0) s.printf("  %lds", p.age_s);
+    s.setCursor(3, 61);
+    s.setTextSize(2);
+    if (!p.has_distance) s.print("eigen GPS?");
+    else if (p.distance_m < 1000) s.printf("%.0fm %s", p.distance_m, compass_point(p.bearing_deg));
+    else s.printf("%.1fkm %s", p.distance_m / 1000, compass_point(p.bearing_deg));
+  }
+  s.pushSprite(0, 0);
+}

@@ -6,6 +6,9 @@
 #include "boards/board.h"
 
 /* ---- panel settings: change these if the picture looks wrong ---- */
+#define BUILTIN_ROTATION 1   // built-in 0.96" screen: 1 or 3 (3 if its text is upside down)
+#define BUILTIN_OFFSET_X 26  // built-in screen: coloured noise on a long side -> change by 1-2
+#define BUILTIN_OFFSET_Y 1   // coloured noise on a short side -> change by 1
 #define TFT_INVERT     false  // true if colours look negative
 #define TFT_RGB_ORDER  false  // true if red and blue are swapped
 #define TFT_OFFSET_X   2      // picture shifted: the ZJY180 needs 2 px right, 1 px down
@@ -25,8 +28,8 @@
  *   TOUCH_SETTLE...   see touch_cb() below: how a press starts and stays put. */
 #define TOUCH_RELEASE_MS 60
 #define TOUCH_SMOOTH     2
-#define TOUCH_SETTLE     3   // readings (15 ms apart) that must agree before a press counts
-#define TOUCH_SETTLE_PX  4   // ... within this many pixels
+#define TOUCH_SETTLE     2   // readings (15 ms apart) that must agree before a press counts
+#define TOUCH_SETTLE_PX  10  // ... within this many pixels (a resistive film wobbles 5-10 px)
 #define TOUCH_DEADZONE   7   // wobble smaller than this keeps the pressed point
 #define TOUCH_SPI_FREQ   1000000
 
@@ -110,9 +113,60 @@ public:
     }
     setPanel(&_panel);
   }
+  lgfx::Bus_SPI *bus() { return &_bus; }
 };
 
 static LGFX tft;
+
+#if defined(BOARD_HELTEC_TRACKER) && BUILTIN_STATUS
+/* The Tracker's built-in 0.96" 80x160 ST7735S, on the same SPI bus as the
+ * touch screen with its own chip-select. Same panel as the M5StickC:
+ * 80x160 glass on a 132x162 ST7735S, offset 26/1, inverted colours. */
+class LGFX_Builtin : public lgfx::LGFX_Device {
+  lgfx::Panel_ST7735S _panel;
+  lgfx::Light_PWM     _light;
+
+public:
+  void attach(lgfx::Bus_SPI *bus) {
+    _panel.setBus(bus);
+    {
+      auto cfg = _panel.config();
+      cfg.pin_cs          = PIN_BUILTIN_TFT_CS;
+      cfg.pin_rst         = PIN_BUILTIN_TFT_RST;
+      cfg.pin_busy        = -1;
+      cfg.panel_width     = 80;    // the glass
+      cfg.panel_height    = 160;
+      cfg.memory_width    = 132;   // the ST7735S chip behind it: the offsets and the
+      cfg.memory_height   = 162;   // rotation are worked out from this
+      cfg.offset_x        = BUILTIN_OFFSET_X;
+      cfg.offset_y        = BUILTIN_OFFSET_Y;
+      cfg.offset_rotation = 0;
+      cfg.readable        = false;
+      cfg.invert          = true;
+      cfg.rgb_order       = false;
+      cfg.dlen_16bit      = false;
+      cfg.bus_shared      = true;
+      _panel.config(cfg);
+    }
+    {
+      auto cfg = _light.config();
+      cfg.pin_bl      = PIN_BUILTIN_TFT_BL;
+      cfg.invert      = false;
+      cfg.freq        = 12000;
+      cfg.pwm_channel = 6;
+      _light.config(cfg);
+      _panel.setLight(&_light);
+    }
+    setPanel(&_panel);
+  }
+};
+static LGFX_Builtin builtin;
+static bool builtin_ok = false;
+
+lgfx::LGFX_Device *display_builtin() { return builtin_ok ? &builtin : nullptr; }
+#else
+lgfx::LGFX_Device *display_builtin() { return nullptr; }
+#endif
 
 static constexpr uint16_t BUF_LINES = 40;
 static uint16_t buf1[DISPLAY_W * BUF_LINES];
@@ -204,6 +258,15 @@ static void touch_cb(lv_indev_t *, lv_indev_data_t *data) {
     logged_at = millis();
   }
   was_down = down;
+  // every 3 s while nothing is pressed: proof that touch is being read, and what the PEN wire says
+  static uint32_t check_at = 0;
+  if (!down && millis() - check_at >= 3000) {
+    check_at = millis();
+    uint16_t rx = 0, ry = 0;
+    const int n = tft.getTouchRaw(&rx, &ry);
+    Serial.printf("# touch: check - PEN=%d (1 = not pressed, 0 = pressed), raw %s %u %u\n",
+                  digitalRead(PIN_TOUCH_IRQ), n ? "touch" : "none", rx, ry);
+  }
 #endif
   data->point.x = last_x;
   data->point.y = last_y;
@@ -268,6 +331,21 @@ void display_init() {
   tft.setBrightness(200);
   tft.fillScreen(TFT_BLACK);
   calibrate(false);
+
+#if defined(BOARD_HELTEC_TRACKER) && BUILTIN_STATUS
+  builtin.attach(tft.bus());   // second screen on the same bus
+  builtin_ok = builtin.init();
+  if (builtin_ok) {
+    builtin.setRotation(BUILTIN_ROTATION);
+    builtin.setBrightness(180);
+    // a white frame on the outermost pixels: shows at once if the offsets are right
+    builtin.fillScreen(TFT_BLACK);
+    builtin.drawRect(0, 0, builtin.width(), builtin.height(), TFT_WHITE);
+    builtin.setTextColor(TFT_WHITE);
+    builtin.drawString("status scherm", 4, 4);
+  }
+  Serial.printf("# display: built-in status screen %s\n", builtin_ok ? "on" : "FAILED");
+#endif
 
   lv_display_t *disp = lv_display_create(DISPLAY_W, DISPLAY_H);
   lv_display_set_flush_cb(disp, flush_cb);

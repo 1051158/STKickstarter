@@ -24,7 +24,7 @@ The LoRa firmware uses GPIO 5/6 for the ADXL345 tilt sensor, so the touch screen
 | CLK | **41** | J3 | SPI clock (display + touch) |
 | MOSI | **42** | J3 | SPI data out (display + touch) |
 | MISO | 44 | J3 | SPI data in (touch) |
-| CS1 | **38** | J3 | display chip-select |
+| CS1 | **26** | J3 | display chip-select (38 is the built-in screen's) |
 | DC | **40** | J3 | display data/command |
 | RES | 7 | J3 | display reset |
 | BLK | 37 | J2 | backlight (PWM) |
@@ -39,6 +39,13 @@ Other pins in use: ADXL345 SDA 5 / SCL 6, LoRa 8–14, GNSS 33–36, Vext 3, LED
 ### ESP32 DevKit (screen only)
 
 CLK 18, MOSI 23, MISO 19, CS1 5, DC 27, RES 33, BLK 32, CS2 21, PEN 22.
+
+### Built-in screen as GPS status screen
+
+Both screens run at the same time. The touch screen shows the app; the built-in 0.96" screen shows the GPS status once a second: fix and satellites, HDOP, board ID and group, and the nearest friend with distance. They share CLK 41, MOSI 42 and DC 40, and each has its own chip-select: the touch screen on **26**, the built-in screen on 38.
+
+* **Built-in text upside down:** set `BUILTIN_ROTATION` to `3` in `src/hal/display.cpp`.
+* **Back to the old wiring** (CS1 on 38, built-in screen off): add `-D BUILTIN_STATUS=0` to `build_flags`.
 
 ## Build & upload
 

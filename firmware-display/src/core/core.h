@@ -86,6 +86,7 @@ const char *core_last_from();                 // name (or ID) of the last messag
 const char *core_last_text();
 uint32_t    core_received_count();
 bool        core_take_incoming();             // true once per new incoming message
+bool        core_take_sent_elsewhere();       // true once after serial TEST sent a message (core_send_text())
 
 /* ---- Bluetooth setup with the phone app ---- */
 bool     core_setup_open();

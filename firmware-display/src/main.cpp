@@ -1,3 +1,4 @@
+
 /*
  * SH KickStarter - prototype firmware: LoRa buddy finder + touch screen
  *
@@ -26,6 +27,7 @@
 #include "app/settings.h"
 #include "ui/ui.h"
 #include "hal/builtin_screen.h"
+#include "hal/builtin_status.h"
 
 static constexpr uint32_t SETUP_HOLD_MS = 3000;    // phone pairing (the core does this on the Tracker)
 static constexpr uint32_t RESET_HOLD_MS = 10000;   // screen settings + touch calibration
@@ -60,6 +62,17 @@ static void check_button() {
   }
 }
 
+#ifdef DISPLAY_TEST
+/* env heltec_tracker_display_test: only the screen. Colours change every
+ * 1.5 s; tapping draws a yellow dot and prints the raw touch values. */
+void setup() {
+  Serial.begin(115200);
+  delay(1500);
+  board_init();
+  display_test_begin();
+}
+void loop() { display_test_loop(); }
+#else
 void setup() {
   Serial.begin(115200);
   delay(300);
@@ -76,6 +89,7 @@ void setup() {
 
   core_begin();        // radio, GPS, Bluetooth, stored group/name/presets
   heading_begin();     // magnetometer, if there is one (after core: it shares the I2C bus)
+  builtin_status_begin();   // GPS status on the built-in 0.96" screen (Tracker)
   settings_load();     // after the core: the name lives there
   Serial.printf("# main: %s, user '%s'\n", BOARD_NAME, userName.c_str());
   ui_init();
@@ -91,5 +105,7 @@ void loop() {
 #endif
   heading_loop();
   const uint32_t idle_ms = lv_timer_handler();
+  builtin_status_loop();
   delay(idle_ms > 5 ? 5 : (idle_ms == 0 ? 1 : idle_ms));
 }
+#endif  // DISPLAY_TEST

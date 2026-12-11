@@ -19,6 +19,13 @@ static ChatMsg *push() {
 }
 
 void chat_poll() {
+  if (core_take_sent_elsewhere()) {   // serial TEST: show it like a message typed here
+    ChatMsg *m = push();
+    m->mine = true;
+    strncpy(m->text, core_send_text(), CORE_MAX_TEXT);
+    m->state = core_send_state();
+    own_last = count - 1;
+  }
   if (core_take_incoming()) {
     received++;
     ChatMsg *m = push();
