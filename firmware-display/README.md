@@ -23,11 +23,11 @@ The LoRa firmware uses GPIO 5/6 for the ADXL345 tilt sensor, so the touch screen
 | GND | GND | | |
 | CLK | **41** | J3 | SPI clock (display + touch) |
 | MOSI | **42** | J3 | SPI data out (display + touch) |
+| RES | 7 | J3 | display reset |
+| DC | **40** | J3 | display data/command |
+| BLK | 37 | J2 | backlight (PWM) |
 | MISO | 44 | J3 | SPI data in (touch) |
 | CS1 | **26** | J3 | display chip-select (38 is the built-in screen's) |
-| DC | **40** | J3 | display data/command |
-| RES | 7 | J3 | display reset |
-| BLK | 37 | J2 | backlight (PWM) |
 | CS2 | **4** | J3 | touch chip-select |
 | PEN | 17 | J3 | touch interrupt |
 | NC | – | | leave unconnected |

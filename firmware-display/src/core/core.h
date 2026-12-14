@@ -22,6 +22,9 @@
 #define CORE_PIN_LEN      7   // "RVV-MVG"
 
 void     core_begin();          // after Serial.begin()
+/* Serial commands the core doesn't know are offered here first (hal/heading:
+ * "MAG ..."). Return true when handled. A default that handles nothing is in the core. */
+bool     core_serial_extra(const char *line);
 void     core_loop();           // every loop()
 uint32_t core_revision();
 

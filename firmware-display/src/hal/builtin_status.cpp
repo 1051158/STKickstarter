@@ -3,6 +3,7 @@
 #include <LovyanGFX.hpp>
 #include "builtin_status.h"
 #include "core/core.h"
+#include "heading.h"
 
 lgfx::LGFX_Device *display_builtin();   // hal/display.cpp: nullptr when there is none
 
@@ -60,6 +61,14 @@ void builtin_status_loop() {
   else s.print("HDOP -");
   s.setCursor(3, 27);
   s.printf("ID %s  %s", core_id(), core_demo_group() ? "demo" : hex);
+
+  s.setCursor(3, 37);
+  s.setTextColor(0xAD55);   // light grey
+  float hd;
+  const int hs = heading_state();
+  if (hs == 2 && heading_get(&hd)) s.printf("Kompas %.0f %s", hd, compass_point(hd));
+  else if (hs == 1) s.print("Kompas: draai 1x rond");
+  else s.print("Kompas: geen");
 
   s.setCursor(3, 47);
   s.setTextColor(TFT_CYAN);

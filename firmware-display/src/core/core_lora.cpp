@@ -955,7 +955,7 @@ void handleSerial(const String &line) {
     simLat = lat;
     simLon = lon;
     nextPosAt = millis();
-  } else if (line.length()) {
+  } else if (line.length() && !core_serial_extra(line.c_str())) {
     Serial.printf("ERR unknown command\n");
   }
 }
@@ -1132,6 +1132,7 @@ void serviceOutbox() {
 // ============================================================================
 
 uint32_t core_revision() { return revision; }
+__attribute__((weak)) bool core_serial_extra(const char *) { return false; }
 const char *core_id() { return myId; }
 const char *core_ble_name() { return bleName; }
 const char *core_name() { return myName; }

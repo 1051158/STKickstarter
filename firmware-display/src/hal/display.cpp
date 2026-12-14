@@ -125,11 +125,17 @@ static LGFX tft;
  * 80x160 glass on a 132x162 ST7735S, offset 26/1, inverted colours. */
 class LGFX_Builtin : public lgfx::LGFX_Device {
   lgfx::Panel_ST7735S _panel;
-  lgfx::Light_PWM     _light;
+  lgfx::Bus_SPI       _bus;     // its own bus object on the same SPI host and pins
+  lgfx::Light_PWM     _light;   // (one bus object shared by two panels hung the board)
 
 public:
   void attach(lgfx::Bus_SPI *bus) {
-    _panel.setBus(bus);
+    {
+      auto cfg = bus->config();   // same host, pins and speed as the touch screen
+      cfg.dma_channel = 0;        // small screen, no DMA needed
+      _bus.config(cfg);
+    }
+    _panel.setBus(&_bus);
     {
       auto cfg = _panel.config();
       cfg.pin_cs          = PIN_BUILTIN_TFT_CS;
