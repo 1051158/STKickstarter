@@ -28,6 +28,6 @@ void board_init() {
   pinMode(PIN_BUILTIN_TFT_BL, OUTPUT);
   digitalWrite(PIN_BUILTIN_TFT_BL, LOW);
 #endif
-  delay(20);
+  delay(10);
 #endif
 }

@@ -78,7 +78,7 @@ void setup() {
 #if ARDUINO_USB_CDC_ON_BOOT
   Serial.setTxTimeoutMs(0);   // USB: never wait for a computer that isn't listening
 #endif
-  delay(300);
+  delay(20);
   board_init();
 
 #ifdef BUILTIN_SCREEN
@@ -108,13 +108,13 @@ void loop() {
   core_loop();
 #ifdef BUILTIN_SCREEN
   builtin_screen_loop();
-  delay(5);
+  delay(2);
   return;
 #endif
   heading_loop();
   const uint32_t idle_ms = lv_timer_handler();
   builtin_status_loop();
   display_loop();
-  delay(idle_ms > 5 ? 5 : (idle_ms == 0 ? 1 : idle_ms));
+  delay(idle_ms > 2 ? 2 : (idle_ms == 0 ? 1 : idle_ms));
 }
 #endif  // DISPLAY_TEST

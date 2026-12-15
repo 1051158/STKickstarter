@@ -2,16 +2,28 @@
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
 #include "builtin_status.h"
+#include "display.h"
 #include "core/core.h"
 #include "heading.h"
 
 lgfx::LGFX_Device *display_builtin();   // hal/display.cpp: nullptr when there is none
 
 static LGFX_Sprite *frame;   // drawn off-screen, then sent at once: no flicker
+static uint32_t last_sig = 0;
+static bool has_drawn = false;
 
 static const char *compass_point(double deg) {
   static const char *names[] = {"N", "NO", "O", "ZO", "Z", "ZW", "W", "NW"};
   return names[(int)((deg + 22.5) / 45) % 8];
+}
+
+static uint32_t fnv_mix(uint32_t h, uint32_t v) {
+  return (h ^ v) * 16777619u;
+}
+
+static uint32_t fnv_str(uint32_t h, const char *s) {
+  while (*s) h = (h ^ (uint8_t)*s++) * 16777619u;
+  return (h ^ 0xffu) * 16777619u;
 }
 
 void builtin_status_begin() {
@@ -28,6 +40,7 @@ void builtin_status_begin() {
   }
   Serial.printf("# status: %dx%d frame %s, free heap %u\n", (int)d->width(), (int)d->height(),
                 frame ? "ok" : "FAILED (no memory)", (unsigned)ESP.getFreeHeap());
+  has_drawn = false;
 }
 
 void builtin_status_loop() {
@@ -43,6 +56,33 @@ void builtin_status_loop() {
   const bool has_peer = core_peers(&p, 1) > 0;
   char hex[9];
   core_group_id_hex(hex);
+  const bool demo = core_demo_group();
+  float hd = 0;
+  const int hs = heading_state();
+  const bool has_hd = (hs == 2 && heading_get(&hd));
+
+  // Dirty check: skip redraw + 25.6 KB shared-SPI transfer when nothing on the status screen changed.
+  uint32_t sig = 2166136261u;
+  sig = fnv_mix(sig, (uint32_t)g.fix);
+  sig = fnv_mix(sig, (uint32_t)g.sats);
+  sig = fnv_mix(sig, (uint32_t)(g.hdop * 10.0));
+  sig = fnv_mix(sig, (uint32_t)demo);
+  sig = fnv_str(sig, hex);
+  sig = fnv_mix(sig, (uint32_t)hs);
+  if (has_hd) sig = fnv_mix(sig, (uint32_t)(int)hd);
+  sig = fnv_mix(sig, (uint32_t)has_peer);
+  if (has_peer) {
+    sig = fnv_str(sig, p.name[0] ? p.name : p.id);
+    sig = fnv_mix(sig, (uint32_t)p.age_s);
+    sig = fnv_mix(sig, (uint32_t)p.has_distance);
+    if (p.has_distance) {
+      sig = fnv_mix(sig, (uint32_t)(p.distance_m < 1000 ? (int)p.distance_m : (int)(p.distance_m / 100)));
+      sig = fnv_mix(sig, (uint32_t)((int)((p.bearing_deg + 22.5) / 45) % 8));
+    }
+  }
+  if (has_drawn && sig == last_sig) return;
+  last_sig = sig;
+  has_drawn = true;
 
   LGFX_Sprite &s = *frame;
   s.fillScreen(TFT_BLACK);
@@ -60,13 +100,11 @@ void builtin_status_loop() {
   if (g.hdop > 0) s.printf("HDOP %.1f %s", g.hdop, g.hdop <= 2 ? "goed" : g.hdop <= 5 ? "matig" : "slecht");
   else s.print("HDOP -");
   s.setCursor(3, 27);
-  s.printf("ID %s  %s", core_id(), core_demo_group() ? "demo" : hex);
+  s.printf("ID %s  %s", core_id(), demo ? "demo" : hex);
 
   s.setCursor(3, 37);
   s.setTextColor(0xAD55);   // light grey
-  float hd;
-  const int hs = heading_state();
-  if (hs == 2 && heading_get(&hd)) s.printf("Kompas %.0f %s", hd, compass_point(hd));
+  if (has_hd) s.printf("Kompas %.0f %s", hd, compass_point(hd));
   else if (hs == 1) s.print("Kompas: draai 1x rond");
   else s.print("Kompas: geen");
 
@@ -83,6 +121,7 @@ void builtin_status_loop() {
     else if (p.distance_m < 1000) s.printf("%.0fm %s", p.distance_m, compass_point(p.bearing_deg));
     else s.printf("%.1fkm %s", p.distance_m / 1000, compass_point(p.bearing_deg));
   }
+  display_flush_sync();
   s.pushSprite(0, 0);
   static bool first = true;
   if (first) Serial.println("# status: first frame drawn");

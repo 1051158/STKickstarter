@@ -180,8 +180,8 @@ static void core_watch(lv_timer_t *) {
     }
   }
 
-  // Live screens: compass dots, countdown
-  if (millis() - last_live < 500) return;
+  // Live screens: compass dots, countdown (dirty-checked inside each screen)
+  if (millis() - last_live < 250) return;
   last_live = millis();
   bool rebuild = false;
   if (current == Screen::Kompas) rebuild = screen_kompas_update();
@@ -208,7 +208,7 @@ void ui_init() {
     dots[i] = ui_box(scr, UI_W / 2 - 8 + i * 6, 2, 3, 3, 0xffffff, LV_RADIUS_CIRCLE);
   }
 
-  lv_timer_create(core_watch, 150, nullptr);
+  lv_timer_create(core_watch, 50, nullptr);
   ui_show(onboarded ? Screen::Kompas : Screen::Naam);
 }
 

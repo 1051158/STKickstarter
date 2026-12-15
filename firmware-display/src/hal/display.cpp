@@ -14,9 +14,9 @@
 #define TFT_RGB_ORDER  false  // true if red and blue are swapped
 #define TFT_OFFSET_X   2      // picture shifted: the ZJY180 needs 2 px right, 1 px down
 #define TFT_OFFSET_Y   1      // (more: raise these; too far: lower them)
-/* Touch logging on Serial: "# touch: ..." lines. Set to 0 when everything works. */
+/* Touch logging on Serial: "# touch: ..." lines. Off by default for speed; -D TOUCH_LOG=1 to enable. */
 #ifndef TOUCH_LOG
-#define TOUCH_LOG 1
+#define TOUCH_LOG 0
 #endif
 
 /* Touch feel (resistive screen):
@@ -32,7 +32,7 @@
 #define TOUCH_SETTLE     2   // readings (15 ms apart) that must agree before a press counts
 #define TOUCH_SETTLE_PX  10  // ... within this many pixels (a resistive film wobbles 5-10 px)
 #define TOUCH_DEADZONE   7   // wobble smaller than this keeps the pressed point
-#define TOUCH_SPI_FREQ   1000000
+#define TOUCH_SPI_FREQ   1000000  // slower SPI = steadier XPT2046 resistive readings
 
 #ifndef TFT_SPI_FREQ
 #define TFT_SPI_FREQ   27000000  // lower to 20000000 if you see stripes
@@ -189,15 +189,18 @@ void display_builtin_step(const char *text) { Serial.printf("# boot: %s\n", text
 lgfx::LGFX_Device *display_builtin() { return nullptr; }
 #endif
 
-static constexpr uint16_t BUF_LINES = 40;
-static uint16_t buf1[DISPLAY_W * BUF_LINES];
-static uint16_t buf2[DISPLAY_W * BUF_LINES];
+static constexpr uint16_t BUF_LINES = 80;   // half-screen DMA double buffers: 2 strips per frame
+static DMA_ATTR uint16_t buf1[DISPLAY_W * BUF_LINES];
+static DMA_ATTR uint16_t buf2[DISPLAY_W * BUF_LINES];
+
+void display_flush_sync() {}
 
 static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map) {
   const uint32_t w = lv_area_get_width(area);
   const uint32_t h = lv_area_get_height(area);
   tft.startWrite();
-  tft.pushImage(area->x1, area->y1, w, h, reinterpret_cast<lgfx::rgb565_t *>(px_map));
+  tft.pushImageDMA(area->x1, area->y1, w, h, reinterpret_cast<lgfx::rgb565_t *>(px_map));
+  tft.waitDMA();
   tft.endWrite();
   lv_display_flush_ready(disp);
 }
@@ -375,7 +378,7 @@ static void calibrate(bool force) {
                             cal[3], cal[4], cal[5], cal[6], cal[7]);
 #endif
   tft.setTouchCalibrate(cal);
-  tft.fillScreen(TFT_BLACK);
+  if (!saved) tft.fillScreen(TFT_BLACK);
 }
 
 void display_init() {

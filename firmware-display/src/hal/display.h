@@ -24,6 +24,9 @@ void display_loop();
 /* A start-up step on Serial and on the built-in screen (Tracker). */
 void display_builtin_step(const char *text);
 
+/* Wait for any in-flight SPI DMA transfer to complete before sharing the SPI bus. */
+void display_flush_sync();
+
 /* Screen test without LVGL (env heltec_tracker_display_test). */
 void display_test_begin();
 void display_test_loop();

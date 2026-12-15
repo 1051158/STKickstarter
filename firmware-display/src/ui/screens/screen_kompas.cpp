@@ -32,11 +32,21 @@ static int people_n = 0;
 static CoreGps gps;
 static lv_obj_t *canvas, *pill_box;
 static char pill_sig[48];
+static uint32_t canvas_sig = 0;
+static bool canvas_drawn = false;
+
+// ESP32-S3 has hardware single-precision FPU (float), not double: float logf + precomputed 1/ln(4) is ~10x faster.
+static constexpr float INV_LN4 = 0.72134752f;
+static constexpr float DEG2RAD_F = 0.0174532925f;
 
 static float distance_radius(double m) {
-  if (m < 25) return (float)LV_MAX(6.0, 19.0 * m / 25.0);
-  const float r = 19.0f + 13.5f * (float)(log(m / 25.0) / log(4.0));   // 19 / 33 / 46 per x4
-  return r > 57 ? 57 : r;
+  const float mf = (float)m;
+  if (mf < 25.0f) {
+    const float r = 0.76f * mf;
+    return r < 6.0f ? 6.0f : r;
+  }
+  const float r = 19.0f + 13.5f * (logf(mf * 0.04f) * INV_LN4);   // 19 / 33 / 46 per x4
+  return r > 57.0f ? 57.0f : r;
 }
 
 static float rotation() {
@@ -45,13 +55,34 @@ static float rotation() {
   return gps.walking ? (float)gps.course_deg : 0.0f;
 }
 
-static bool dot_pos(const Person &p, float *x, float *y) {
+static bool dot_pos(const Person &p, float rot, float *x, float *y) {
   if (!p.located || !p.peer.has_distance) return false;
-  const float a = (float)(p.peer.bearing_deg - rotation()) * (float)M_PI / 180.0f;
+  const float a = ((float)p.peer.bearing_deg - rot) * DEG2RAD_F;
   const float r = distance_radius(p.peer.distance_m);
   *x = CX + r * sinf(a);
   *y = CY - r * cosf(a);
   return true;
+}
+
+static uint32_t compute_canvas_sig() {
+  const float rot = rotation();
+  const char *sel = ui_selected();
+  uint32_t h = 2166136261u;
+  auto mix = [&](uint32_t v) { h = (h ^ v) * 16777619u; };
+  mix((uint32_t)(int32_t)lroundf(rot));
+  mix((uint32_t)userColor);
+  mix((uint32_t)people_n);
+  for (int i = 0; i < people_n; i++) {
+    float x, y;
+    if (!dot_pos(people[i], rot, &x, &y)) continue;
+    const bool stale = people[i].peer.age_s < 0 || people[i].peer.age_s > 120;
+    const bool is_sel = strcmp(people[i].id, sel) == 0;
+    mix((uint32_t)(int32_t)lroundf(x));
+    mix((uint32_t)(int32_t)lroundf(y));
+    mix((uint32_t)people[i].color);
+    mix((uint32_t)((stale ? 1u : 0u) | (is_sel ? 2u : 0u)));
+  }
+  return h;
 }
 
 static void circle(lv_layer_t *layer, float x, float y, float r, lv_color_t c, lv_opa_t opa, int width) {
@@ -110,14 +141,15 @@ static void draw(lv_event_t *e) {
   circle(layer, CX, CY, 7, me, 50, 7);
   circle(layer, CX, CY, 3.5f, me, LV_OPA_COVER, 4);
 
+  const char *sel = ui_selected();
   for (int i = 0; i < people_n; i++) {
     float x, y;
-    if (!dot_pos(people[i], &x, &y)) continue;
+    if (!dot_pos(people[i], rot, &x, &y)) continue;
     const lv_color_t c = lv_color_hex(people[i].color);
     const bool stale = people[i].peer.age_s < 0 || people[i].peer.age_s > 120;
     circle(layer, x, y, 4.5f, c, stale ? 25 : 70, 5);
     circle(layer, x, y, 2, c, stale ? 110 : LV_OPA_COVER, 2);
-    if (strcmp(people[i].id, ui_selected()) == 0) circle(layer, x, y, 6, lv_color_white(), 200, 1);
+    if (strcmp(people[i].id, sel) == 0) circle(layer, x, y, 6, lv_color_white(), 200, 1);
   }
 }
 
@@ -167,9 +199,10 @@ static void tap(lv_event_t *) {
   lv_indev_get_point(indev, &p);
   int best = -1;
   float best_d = 12 * 12;   // finger-sized: within 12 px of a dot
+  const float rot = rotation();
   for (int i = 0; i < people_n; i++) {
     float x, y;
-    if (!dot_pos(people[i], &x, &y)) continue;
+    if (!dot_pos(people[i], rot, &x, &y)) continue;
     const float d = (x - p.x) * (x - p.x) + (y - p.y) * (y - p.y);
     if (d < best_d) {
       best_d = d;
@@ -178,6 +211,8 @@ static void tap(lv_event_t *) {
   }
   ui_select(best >= 0 ? people[best].id : "");
   update_pill();
+  canvas_sig = compute_canvas_sig();
+  canvas_drawn = true;
   lv_obj_invalidate(canvas);
 }
 
@@ -189,6 +224,8 @@ static void hold(lv_event_t *) {
 void screen_kompas(lv_obj_t *c) {
   refresh_data();
   pill_sig[0] = 0;
+  canvas_sig = compute_canvas_sig();
+  canvas_drawn = true;
 
   canvas = ui_plain(c);
   lv_obj_set_size(canvas, UI_W, UI_H);
@@ -207,6 +244,11 @@ void screen_kompas(lv_obj_t *c) {
 bool screen_kompas_update() {
   refresh_data();
   update_pill();
-  lv_obj_invalidate(canvas);
+  const uint32_t sig = compute_canvas_sig();
+  if (!canvas_drawn || sig != canvas_sig) {
+    canvas_sig = sig;
+    canvas_drawn = true;
+    lv_obj_invalidate(canvas);
+  }
   return false;
 }

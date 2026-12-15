@@ -125,7 +125,7 @@ char presets[MAX_PRESETS][PRESET_LEN + 1];
 int numPresets = 0;
 
 SPIClass loraSpi(FSPI);
-SX1262 radio = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY, loraSpi);
+SX1262 radio = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY, loraSpi, SPISettings(8000000, MSBFIRST, SPI_MODE0));
 HardwareSerial gnssSerial(1);
 TinyGPSPlus gps;
 Preferences prefs;
@@ -283,9 +283,32 @@ void sendFrame(const uint8_t *frame, size_t len) {
   radio.startReceive();
 }
 
+// Non-blocking ACK queue: waits 30 ms so the sender switches to RX without stalling the MCU/LVGL.
+struct PendingAck {
+  bool active;
+  uint32_t sendAt;
+  char packet[32];
+  size_t len;
+};
+PendingAck pendingAcks[4];
+
+void queueAck(const char *from, unsigned n) {
+  for (auto &a : pendingAcks) {
+    if (!a.active) {
+      int k = snprintf(a.packet, sizeof(a.packet), "A %s %s %u", myId, from, n);
+      if (k > 0 && (size_t)k < sizeof(a.packet)) {
+        a.len = (size_t)k;
+        a.sendAt = millis() + 30;
+        a.active = true;
+      }
+      return;
+    }
+  }
+}
+
 // Encrypts [counter][text packet] for our group; the group ID goes along unencrypted but authenticated.
-void transmit(const String &packet) {
-  size_t len = CTR_LEN + packet.length();
+void transmit(const char *packet, size_t packetLen) {
+  size_t len = CTR_LEN + packetLen;
   uint8_t frame[256], plain[256];
   if (len > sizeof(frame) - OVERHEAD) {
     Serial.printf("ERR packet too long\n");
@@ -295,12 +318,22 @@ void transmit(const String &packet) {
   if (txCtr == txCtrEnd) prefs.putUInt("ctr", txCtrEnd += CTR_BLOCK);
   memcpy(plain, &txCtr, CTR_LEN);  // little-endian on the ESP32
   txCtr++;
-  memcpy(plain + CTR_LEN, packet.c_str(), packet.length());
+  memcpy(plain + CTR_LEN, packet, packetLen);
   memcpy(frame, groupId, GID_LEN);
   esp_fill_random(frame + GID_LEN, NONCE_LEN);
   mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, len, frame + GID_LEN, NONCE_LEN, groupId, GID_LEN, plain,
                             frame + GID_LEN + NONCE_LEN, TAG_LEN, frame + GID_LEN + NONCE_LEN + len);
   sendFrame(frame, len + OVERHEAD);
+}
+
+void serviceAcks() {
+  const uint32_t now = millis();
+  for (auto &a : pendingAcks) {
+    if (a.active && (int32_t)(now - a.sendAt) >= 0) {
+      a.active = false;
+      transmit(a.packet, a.len);
+    }
+  }
 }
 
 // The replay table is saved per group: rejoining a group brings its counters back, so its old packets stay out.
@@ -381,30 +414,32 @@ bool alreadySeen(const char *from, unsigned n) {
   return false;
 }
 
-void handleRadio(const String &pkt) {
+void handleRadio(const char *pkt, size_t pktLen) {
+  if (!pktLen) return;
   float rssi = radio.getRSSI(), snr = radio.getSNR();
   char kind = pkt[0];
   char a[5] = "", b[5] = "";
   unsigned n = 0;
   int textAt = 0;
 
-  if (kind == 'M' && sscanf(pkt.c_str(), "M %4s %u %n", a, &n, &textAt) == 2 && textAt > 0) {
+  if (kind == 'M' && sscanf(pkt, "M %4s %u %n", a, &n, &textAt) == 2 && textAt > 0) {
     if (strcmp(a, myId) == 0) return;
-    delay(30);  // let the sender switch back to receive
-    transmit("A " + String(myId) + " " + a + " " + n);
+    queueAck(a, n);  // non-blocking 30 ms turnaround so LVGL/touch/GNSS keep running
     if (alreadySeen(a, n)) return;  // a retry whose ack got lost
     lastRssi = rssi;
     lastSnr = snr;
     strcpy(lastFrom, a);
-    lastText = pkt.substring(textAt);
+    lastText = pkt + textAt;
     for (unsigned i = 0; i < lastText.length(); i++)
       if ((uint8_t)lastText[i] < 0x20 || lastText[i] == 0x7F) lastText.setCharAt(i, ' ');  // keep one line per message on serial
     recvCount++;
-    prefs.putString("last", String(a) + " " + lastText);
+    char lastBuf[6 + MAX_TEXT];
+    snprintf(lastBuf, sizeof(lastBuf), "%s %s", a, lastText.c_str());
+    prefs.putString("last", lastBuf);
     Serial.printf("MSG %s %u %.0f %.1f %s\n", a, n, rssi, snr, lastText.c_str());
     incoming = true;
     drawScreen();
-  } else if (kind == 'A' && sscanf(pkt.c_str(), "A %4s %4s %u", a, b, &n) == 3 && strcmp(b, myId) == 0) {
+  } else if (kind == 'A' && sscanf(pkt, "A %4s %4s %u", a, b, &n) == 3 && strcmp(b, myId) == 0) {
     for (auto &p : outbox) {
       if (p.active && p.n == n) {
         p.active = false;
@@ -415,11 +450,11 @@ void handleRadio(const String &pkt) {
         drawScreen();
       }
     }
-  } else if (kind == 'R' && sscanf(pkt.c_str(), "R %4s %4s %u", a, b, &n) == 3 && strcmp(b, myId) == 0) {
+  } else if (kind == 'R' && sscanf(pkt, "R %4s %4s %u", a, b, &n) == 3 && strcmp(b, myId) == 0) {
     Serial.printf("READ %s %u\n", a, n);
-  } else if (kind == 'P' && sscanf(pkt.c_str(), "P %4s %n", a, &textAt) == 1 && textAt > 0 && strcmp(a, myId) != 0) {
+  } else if (kind == 'P' && sscanf(pkt, "P %4s %n", a, &textAt) == 1 && textAt > 0 && strcmp(a, myId) != 0) {
     char *end;
-    double plat = strtod(pkt.c_str() + textAt, &end), plon = strtod(end, nullptr);
+    double plat = strtod(pkt + textAt, &end), plon = strtod(end, nullptr);
     if (plat < -90 || plat > 90 || plon < -180 || plon > 180) return;
     Peer *slot = nullptr;
     for (auto &p : peers)
@@ -434,7 +469,7 @@ void handleRadio(const String &pkt) {
     if (isNew) saveState();
     nextReportAt = 0;  // report the new position right away
     drawScreen();
-  } else if (kind == 'F' && sscanf(pkt.c_str(), "F %4s", a) == 1 && strcmp(a, myId) != 0) {
+  } else if (kind == 'F' && sscanf(pkt, "F %4s", a) == 1 && strcmp(a, myId) != 0) {
     strcpy(flashFrom, a);
     flashUntil = millis() + FLASH_MS;
     Serial.printf("FINDME %s\n", a);
@@ -443,16 +478,30 @@ void handleRadio(const String &pkt) {
 }
 
 void toHex(const uint8_t *b, size_t n, char *out) {
-  for (size_t i = 0; i < n; i++) sprintf(out + 2 * i, "%02X", b[i]);
+  static const char HEX_LUT[16] = {'0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F'};
+  for (size_t i = 0; i < n; i++) {
+    out[2 * i]     = HEX_LUT[b[i] >> 4];
+    out[2 * i + 1] = HEX_LUT[b[i] & 0x0F];
+  }
   out[2 * n] = 0;
 }
 
+static inline int hexNibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  return -1;
+}
+
 bool fromHex(const char *s, uint8_t *out, size_t n) {
-  if (strlen(s) != 2 * n) return false;
-  for (size_t i = 0; i < 2 * n; i++)
-    if (!isxdigit((uint8_t)s[i])) return false;
-  for (size_t i = 0; i < n; i++) sscanf(s + 2 * i, "%2hhx", &out[i]);
-  return true;
+  for (size_t i = 0; i < n; i++) {
+    int hi = hexNibble(s[2 * i]);
+    if (hi < 0) return false;
+    int lo = hexNibble(s[2 * i + 1]);
+    if (lo < 0) return false;
+    out[i] = (uint8_t)((hi << 4) | lo);
+  }
+  return s[2 * n] == '\0';
 }
 
 void printLast() {
@@ -497,7 +546,7 @@ void receiveFrame(const uint8_t *frame, size_t len) {
   // safe: after a restart the outbox is empty, so a replayed ack does nothing, and a replayed position is
   // less than a minute old.
   if (strchr("MRF", text[CTR_LEN])) saveState();
-  handleRadio(String(text + CTR_LEN));
+  handleRadio(text + CTR_LEN, textLen - CTR_LEN);
 }
 
 void printGroup() {
@@ -524,11 +573,13 @@ void useGroup(const uint8_t *gid, const uint8_t *key, bool demo) {
 
 // Joins a group from 4 ID bytes and 16 key bytes, as sent by GROUP over serial or the group characteristic.
 // Null or the demo group's own bytes go back to the demo group. Stored, so the group survives a restart.
-void setGroup(const uint8_t *group) {
+void setGroup(const uint8_t *group, bool clearLabel = true) {
   saveState();  // the old group's replay table, before it is swapped out
-  groupLabel[0] = groupPin[0] = 0;  // core_group_join() sets these again for a group typed on the board
-  prefs.remove("glabel");
-  prefs.remove("gpin");
+  if (clearLabel) {
+    groupLabel[0] = groupPin[0] = 0;  // core_group_join() sets these directly without redundant flash erases
+    prefs.remove("glabel");
+    prefs.remove("gpin");
+  }
   if (!group || (memcmp(group, DEMO_GID, GID_LEN) == 0 && memcmp(group + GID_LEN, DEMO_KEY, 16) == 0)) {
     prefs.remove("group");
     useGroup(DEMO_GID, DEMO_KEY, true);
@@ -636,6 +687,8 @@ struct SetupCallbacks : NimBLEServerCallbacks, NimBLECharacteristicCallbacks {
       server->disconnect(info.getConnHandle());
       return;
     }
+    // Request fast BLE connection interval (7.5-15 ms) for rapid pairing & GATT setup writes.
+    server->updateConnParams(info.getConnHandle(), 6, 12, 0, 200);
     wrote = false;
   }
 
@@ -720,6 +773,7 @@ struct SetupCallbacks : NimBLEServerCallbacks, NimBLECharacteristicCallbacks {
 void initBle() {
   snprintf(bleName, sizeof(bleName), "Buddy-%s", myId);
   NimBLEDevice::init(bleName);
+  NimBLEDevice::setMTU(256);  // fit friends & presets in a single ATT write instead of 20-byte chunks
   NimBLEDevice::setSecurityAuth(true, false, true);  // bonding, no MITM protection (Just Works), Secure Connections
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
   bleServer = NimBLEDevice::createServer();
@@ -815,7 +869,9 @@ void serviceSetup() {
 }
 
 void sendFindMe() {
-  transmit("F " + String(myId));
+  char pkt[16];
+  int k = snprintf(pkt, sizeof(pkt), "F %s", myId);
+  if (k > 0) transmit(pkt, (size_t)k);
   Serial.printf("FINDSENT\n");
 }
 
@@ -879,6 +935,14 @@ void handleSerial(const String &line) {
     printGroup();
     printNames();
     printLast();
+  } else if (line == "RECAL") {
+    Preferences calp;
+    calp.begin("touchcal", false);
+    calp.clear();
+    calp.end();
+    Serial.println("# touch: calibration cleared, restarting...");
+    delay(50);
+    ESP.restart();
   } else if (line == "TILT") {
     if (!accelAddr) accelBegin();
     printTilt();
@@ -939,7 +1003,9 @@ void handleSerial(const String &line) {
     }
     Serial.printf("ERR outbox full %u\n", n);
   } else if (sscanf(line.c_str(), "READ %4s %u", from, &n) == 2) {
-    transmit("R " + String(myId) + " " + from + " " + n);
+    char pkt[32];
+    int k = snprintf(pkt, sizeof(pkt), "R %s %s %u", myId, from, n);
+    if (k > 0) transmit(pkt, (size_t)k);
   } else if (line == "FINDME") {
     sendFindMe();
   } else if (line == "SETPOS off") {
@@ -962,8 +1028,10 @@ void handleSerial(const String &line) {
 
 void core_begin() {
   pinMode(VEXT_EN, OUTPUT);
-  digitalWrite(VEXT_EN, HIGH);
-  delay(50);
+  if (digitalRead(VEXT_EN) != HIGH) {
+    digitalWrite(VEXT_EN, HIGH);
+    delay(20);
+  }
 
   uint64_t mac = ESP.getEfuseMac();
   snprintf(myId, sizeof(myId), "%02X%02X", (uint8_t)(mac >> 32), (uint8_t)(mac >> 40));
@@ -979,11 +1047,12 @@ void core_begin() {
 
   pinMode(GNSS_RST, OUTPUT);
   digitalWrite(GNSS_RST, HIGH);
+  gnssSerial.setRxBufferSize(1024);
   gnssSerial.begin(115200, SERIAL_8N1, GNSS_RX, GNSS_TX);
   pinMode(LED_PIN, OUTPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
-  Wire.begin(ACCEL_SDA, ACCEL_SCL, 100000);
-  Wire.setTimeOut(20);  // a missing sensor costs at most a few ms per report
+  Wire.begin(ACCEL_SDA, ACCEL_SCL, 400000);
+  Wire.setTimeOut(5);  // fast probe when no tilt sensor is attached
   accelBegin();
   Serial.printf("ID %s\n", myId);
 
@@ -1023,7 +1092,16 @@ void core_begin() {
 void serviceOutbox();
 
 void serviceLocation() {
-  while (gnssSerial.available()) gps.encode(gnssSerial.read());
+  int avail = gnssSerial.available();
+  if (avail > 0) {
+    uint8_t buf[128];
+    while (avail > 0) {
+      int n = gnssSerial.read(buf, avail > (int)sizeof(buf) ? (int)sizeof(buf) : avail);
+      if (n <= 0) break;
+      for (int i = 0; i < n; i++) gps.encode((char)buf[i]);
+      avail -= n;
+    }
+  }
   // Configure the GNSS chip once it talks, so it has finished starting up. It restarts itself to apply this.
   static bool gnssConfigured = false;
   if (!gnssConfigured && gps.charsProcessed() > 0) {
@@ -1055,7 +1133,9 @@ void serviceLocation() {
   int own = ownPos(lat, lon);
   // Real positions also go out on the demo group, for testing. Its key is public: anyone can read them there.
   if (own && (int32_t)(millis() - nextPosAt) >= 0) {
-    transmit("P " + String(myId) + " " + String(lat, 6) + " " + String(lon, 6));
+    char pkt[48];
+    int k = snprintf(pkt, sizeof(pkt), "P %s %.6f %.6f", myId, lat, lon);
+    if (k > 0) transmit(pkt, (size_t)k);
     nextPosAt = millis() + POS_EVERY_MS + random(0, 3000);
   }
 
@@ -1098,6 +1178,7 @@ void core_loop() {
     else if (state != RADIOLIB_ERR_CRC_MISMATCH) Serial.printf("ERR radio rx %d\n", state);
   }
 
+  serviceAcks();
   serviceLocation();
   serviceOutbox();
   serviceSetup();
@@ -1118,7 +1199,9 @@ void serviceOutbox() {
     drawScreen();
     return;
   }
-  transmit("M " + String(myId) + " " + next->n + " " + next->text);
+  char pkt[220];
+  int k = snprintf(pkt, sizeof(pkt), "M %s %u %s", myId, next->n, next->text.c_str());
+  if (k > 0) transmit(pkt, (size_t)k < sizeof(pkt) ? (size_t)k : sizeof(pkt) - 1);
   if (next->tries++ == 0) {
     Serial.printf("SENT %u\n", next->n);
     sentCount++;
@@ -1171,7 +1254,7 @@ static void groupFromWords(const char *name, const char *pin, uint8_t out[GID_LE
 void core_group_join(const char *name, const char *pin) {
   uint8_t group[GID_LEN + 16];
   groupFromWords(name, pin, group);
-  setGroup(group);  // clears the label; set it again below
+  setGroup(group, false);  // skip redundant glabel/gpin NVS erase before writing new values below
   strncpy(groupLabel, name, sizeof(groupLabel) - 1);
   groupLabel[sizeof(groupLabel) - 1] = 0;
   strncpy(groupPin, pin, sizeof(groupPin) - 1);

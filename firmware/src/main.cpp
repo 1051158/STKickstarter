@@ -115,8 +115,11 @@ int numPresets = 0;
 
 SPIClass loraSpi(FSPI);
 SPIClass tftSpi(HSPI);
-SX1262 radio = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY, loraSpi);
+SX1262 radio = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY, loraSpi, SPISettings(8000000, MSBFIRST, SPI_MODE0));
 Adafruit_ST7735 tft(&tftSpi, TFT_CS, TFT_DC, TFT_RST);
+GFXcanvas16 canvas(160, 80);  // off-screen framebuffer: 1 burst SPI transfer, zero flicker, dirty-checked
+uint32_t lastFrameHash = 0;
+bool frameDrawn = false;
 HardwareSerial gnssSerial(1);
 TinyGPSPlus gps;
 Preferences prefs;
@@ -231,110 +234,131 @@ Peer *latestPeer() {
 }
 
 void drawArrow(int cx, int cy, double deg, uint16_t color) {
-  double a = deg * DEG_TO_RAD;
-  auto px = [&](double r, double off) { return cx + (int)(r * sin(a + off)); };
-  auto py = [&](double r, double off) { return cy - (int)(r * cos(a + off)); };
-  tft.fillTriangle(px(30, 0), py(30, 0), px(20, 2.5), py(20, 2.5), px(8, PI), py(8, PI), color);
-  tft.fillTriangle(px(30, 0), py(30, 0), px(20, -2.5), py(20, -2.5), px(8, PI), py(8, PI), color);
+  // ESP32-S3 hardware float FPU: compute sinf/cosf once and derive wings via angle-addition (cos/sin of 2.5 rad).
+  static constexpr float COS_WING = -0.8011436f;  // cos(2.5)
+  static constexpr float SIN_WING =  0.5984721f;  // sin(2.5)
+  const float a = (float)deg * 0.0174532925f;
+  const float sa = sinf(a), ca = cosf(a);
+  const int tipX = cx + (int)(30.0f * sa), tipY = cy - (int)(30.0f * ca);
+  const int tailX = cx - (int)(8.0f * sa), tailY = cy + (int)(8.0f * ca);
+  // sin(a +- 2.5) = sa*cos(2.5) +- ca*sin(2.5); cos(a +- 2.5) = ca*cos(2.5) -+ sa*sin(2.5)
+  const float sP = sa * COS_WING + ca * SIN_WING, cP = ca * COS_WING - sa * SIN_WING;
+  const float sM = sa * COS_WING - ca * SIN_WING, cM = ca * COS_WING + sa * SIN_WING;
+  canvas.fillTriangle(tipX, tipY, cx + (int)(20.0f * sP), cy - (int)(20.0f * cP), tailX, tailY, color);
+  canvas.fillTriangle(tipX, tipY, cx + (int)(20.0f * sM), cy - (int)(20.0f * cM), tailX, tailY, color);
 }
 
 void drawLocate() {
-  tft.fillScreen(ST77XX_BLACK);
-  tft.drawCircle(40, 40, 36, ST77XX_WHITE);
+  canvas.fillScreen(ST77XX_BLACK);
+  canvas.drawCircle(40, 40, 36, ST77XX_WHITE);
   double lat, lon;
   int own = ownPos(lat, lon);
   Peer *p = latestPeer();
-  tft.setTextSize(1);
-  tft.setTextColor(ST77XX_WHITE);
-  tft.setCursor(84, 0);
+  canvas.setTextSize(1);
+  canvas.setTextColor(ST77XX_WHITE);
+  canvas.setCursor(84, 0);
   if (!p) {
-    tft.print("Geen vriend");
-    tft.setCursor(84, 12);
-    tft.print("in de buurt");
+    canvas.print("Geen vriend");
+    canvas.setCursor(84, 12);
+    canvas.print("in de buurt");
   } else {
     uint32_t age = (millis() - p->at) / 1000;
     bool stale = p->restored || age > PEER_STALE_S;
-    tft.setTextColor(stale ? ST77XX_RED : ST77XX_YELLOW);
-    if (nameOf(p->id) == p->id) tft.printf("Vriend %s", p->id);
-    else tft.print(nameOf(p->id));
+    canvas.setTextColor(stale ? ST77XX_RED : ST77XX_YELLOW);
+    if (nameOf(p->id) == p->id) canvas.printf("Vriend %s", p->id);
+    else canvas.print(nameOf(p->id));
     if (own) {
       double dist = TinyGPSPlus::distanceBetween(lat, lon, p->lat, p->lon);
       double bearing = TinyGPSPlus::courseTo(lat, lon, p->lat, p->lon);
-      tft.setTextColor(ST77XX_WHITE);
-      tft.setTextSize(2);
-      tft.setCursor(84, 12);
-      if (dist < 1000) tft.printf("%.0f m", dist);
-      else tft.printf("%.1fkm", dist / 1000);
-      tft.setTextSize(1);
-      tft.setCursor(84, 32);
-      tft.printf("%.0f %s", bearing, compassPoint(bearing));
+      canvas.setTextColor(ST77XX_WHITE);
+      canvas.setTextSize(2);
+      canvas.setCursor(84, 12);
+      if (dist < 1000) canvas.printf("%.0f m", dist);
+      else canvas.printf("%.1fkm", dist / 1000);
+      canvas.setTextSize(1);
+      canvas.setCursor(84, 32);
+      canvas.printf("%.0f %s", bearing, compassPoint(bearing));
       bool walking = own == 1 && gps.speed.isValid() && gps.speed.kmph() > WALKING_KMH && gps.course.isValid();
       if (dist < NEARBY_M) {
-        tft.setCursor(16, 36);
-        tft.print("Dichtbij");
+        canvas.setCursor(16, 36);
+        canvas.print("Dichtbij");
       } else if (walking) {
         drawArrow(40, 40, bearing - gps.course.deg(), ST77XX_GREEN);  // screen top = walking direction
-        tft.setCursor(2, 0);
-        tft.print("loop");
+        canvas.setCursor(2, 0);
+        canvas.print("loop");
       } else {
         drawArrow(40, 40, bearing, ST77XX_CYAN);  // map direction: hold the screen top to the north
-        tft.setCursor(37, 6);
-        tft.print("N");
+        canvas.setCursor(37, 6);
+        canvas.print("N");
       }
     } else {
-      tft.setCursor(84, 16);
-      tft.setTextColor(ST77XX_WHITE);
-      tft.print("Wacht op");
-      tft.setCursor(84, 26);
-      tft.print("eigen GPS");
+      canvas.setCursor(84, 16);
+      canvas.setTextColor(ST77XX_WHITE);
+      canvas.print("Wacht op");
+      canvas.setCursor(84, 26);
+      canvas.print("eigen GPS");
     }
     if (p->restored) {
-      tft.setTextColor(ST77XX_RED);
-      tft.setCursor(82, 46);  // 13 characters only fit from x 82
-      tft.print("voor herstart");
+      canvas.setTextColor(ST77XX_RED);
+      canvas.setCursor(82, 46);  // 13 characters only fit from x 82
+      canvas.print("voor herstart");
     } else {
-      tft.setTextColor(ST77XX_WHITE);
-      tft.setCursor(84, 46);
-      tft.printf("%lus geleden", age);
+      canvas.setTextColor(ST77XX_WHITE);
+      canvas.setCursor(84, 46);
+      canvas.printf("%lus geleden", age);
     }
   }
   if (!p || !own) {
-    tft.setTextSize(3);
-    tft.setCursor(32, 30);
-    tft.print("?");
-    tft.setTextSize(1);
+    canvas.setTextSize(3);
+    canvas.setCursor(32, 30);
+    canvas.print("?");
+    canvas.setTextSize(1);
   }
   if (demoGroup) {  // the demo group's key is public, so no real position goes out
-    tft.setTextColor(ST77XX_MAGENTA);
-    tft.setCursor(82, 58);
-    tft.print("Stel groep in");
+    canvas.setTextColor(ST77XX_MAGENTA);
+    canvas.setCursor(82, 58);
+    canvas.print("Stel groep in");
   }
-  tft.setCursor(84, 70);
-  tft.setTextColor(own ? ST77XX_GREEN : ST77XX_RED);
-  if (own == 2) tft.print("GPS test");
-  else tft.printf("GPS %s %lu", own ? "sat" : "zoekt", gps.satellites.isValid() ? gps.satellites.value() : 0);
+  canvas.setCursor(84, 70);
+  canvas.setTextColor(own ? ST77XX_GREEN : ST77XX_RED);
+  if (own == 2) canvas.print("GPS test");
+  else canvas.printf("GPS %s %lu", own ? "sat" : "zoekt", gps.satellites.isValid() ? gps.satellites.value() : 0);
+}
+
+void presentCanvas() {
+  const uint32_t *words = reinterpret_cast<const uint32_t *>(canvas.getBuffer());
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < (160 * 80) / 2; i++) {
+    h ^= words[i];
+    h *= 16777619u;
+  }
+  if (frameDrawn && h == lastFrameHash) return;  // identical frame: skip SPI transfer completely
+  lastFrameHash = h;
+  frameDrawn = true;
+  tft.drawRGBBitmap(0, 0, canvas.getBuffer(), 160, 80);
 }
 
 void drawFlash() {
   bool on = (millis() / 400) % 2;
-  tft.fillScreen(on ? ST77XX_YELLOW : ST77XX_BLACK);
-  tft.setTextColor(on ? ST77XX_BLACK : ST77XX_YELLOW);
-  tft.setTextSize(2);
-  tft.setCursor(8, 20);
-  tft.printf("%s zoekt", flashFrom);
-  tft.setCursor(8, 44);
-  tft.print("je!");
-  tft.setTextSize(1);
+  canvas.fillScreen(on ? ST77XX_YELLOW : ST77XX_BLACK);
+  canvas.setTextColor(on ? ST77XX_BLACK : ST77XX_YELLOW);
+  canvas.setTextSize(2);
+  canvas.setCursor(8, 20);
+  canvas.printf("%s zoekt", flashFrom);
+  canvas.setCursor(8, 44);
+  canvas.print("je!");
+  canvas.setTextSize(1);
+  presentCanvas();
 }
 
 void drawPreset() {
-  tft.fillScreen(ST77XX_BLACK);
-  tft.setTextSize(1);
-  tft.setTextColor(ST77XX_YELLOW);
-  tft.setCursor(0, 0);
-  tft.printf("Bericht %d/%d", preset + 1, numPresets);
-  tft.setTextColor(ST77XX_WHITE);
-  tft.setTextSize(2);
+  canvas.fillScreen(ST77XX_BLACK);
+  canvas.setTextSize(1);
+  canvas.setTextColor(ST77XX_YELLOW);
+  canvas.setCursor(0, 0);
+  canvas.printf("Bericht %d/%d", preset + 1, numPresets);
+  canvas.setTextColor(ST77XX_WHITE);
+  canvas.setTextSize(2);
   // 13 characters fit on a line: break a longer preset at its last space before that, or else at 13.
   const char *text = presets[preset];
   int len = strlen(text), cut = len;
@@ -346,46 +370,50 @@ void drawPreset() {
         break;
       }
   }
-  tft.setCursor(0, len > 13 ? 14 : 22);
-  tft.printf("%.*s", cut, text);
+  canvas.setCursor(0, len > 13 ? 14 : 22);
+  canvas.printf("%.*s", cut, text);
   if (len > 13) {
-    tft.setCursor(0, 32);
-    tft.print(text + cut + (text[cut] == ' '));
+    canvas.setCursor(0, 32);
+    canvas.print(text + cut + (text[cut] == ' '));
   }
-  tft.setTextSize(1);
-  tft.setTextColor(ST77XX_GREEN);
-  tft.setCursor(0, 50);
-  if (preset == presetSent) tft.print(presetState);
-  tft.setTextColor(ST77XX_CYAN);
-  tft.setCursor(0, 70);
-  tft.print("kort: verder  lang: stuur");
+  canvas.setTextSize(1);
+  canvas.setTextColor(ST77XX_GREEN);
+  canvas.setCursor(0, 50);
+  if (preset == presetSent) canvas.print(presetState);
+  canvas.setTextColor(ST77XX_CYAN);
+  canvas.setCursor(0, 70);
+  canvas.print("kort: verder  lang: stuur");
 }
 
 void drawSetup() {
-  tft.fillScreen(ST77XX_BLACK);
-  tft.setTextSize(1);
-  tft.setTextColor(ST77XX_YELLOW);
-  tft.setCursor(0, 0);
-  tft.print("Instellen via Bluetooth");
-  tft.setTextColor(ST77XX_WHITE);
-  tft.setCursor(0, 14);
-  tft.print(bleName);
-  tft.setTextSize(3);
-  tft.setCursor(0, 30);
-  tft.printf("%06lu", (unsigned long)setupCode);
-  tft.setTextSize(1);
-  tft.setTextColor(ST77XX_CYAN);
-  tft.setCursor(0, 64);
-  tft.printf("Nog %lus open", (unsigned long)(setupUntil - millis()) / 1000);
+  canvas.fillScreen(ST77XX_BLACK);
+  canvas.setTextSize(1);
+  canvas.setTextColor(ST77XX_YELLOW);
+  canvas.setCursor(0, 0);
+  canvas.print("Instellen via Bluetooth");
+  canvas.setTextColor(ST77XX_WHITE);
+  canvas.setCursor(0, 14);
+  canvas.print(bleName);
+  canvas.setTextSize(3);
+  canvas.setCursor(0, 30);
+  canvas.printf("%06lu", (unsigned long)setupCode);
+  canvas.setTextSize(1);
+  canvas.setTextColor(ST77XX_CYAN);
+  canvas.setCursor(0, 64);
+  canvas.printf("Nog %lus open", (unsigned long)(setupUntil - millis()) / 1000);
 }
 
 void showStats();
 void drawScreen() {
-  if ((int32_t)(millis() - flashUntil) < 0) drawFlash();
-  else if (setupOpen) drawSetup();
+  if ((int32_t)(millis() - flashUntil) < 0) {
+    drawFlash();
+    return;
+  }
+  if (setupOpen) drawSetup();
   else if (screen == LOCATE) drawLocate();
   else if (screen == PRESET) drawPreset();
   else showStats();
+  presentCanvas();
 }
 
 // Queue a message from the board itself; the Mac app hears about it through PRESET.
@@ -406,20 +434,21 @@ void sendPreset() {
 }
 
 void showStats() {
-  tft.fillScreen(ST77XX_BLACK);
-  tft.setCursor(0, 0);
-  tft.setTextColor(ST77XX_YELLOW);
-  if (myName[0]) tft.printf("%s  ID %s\n", myName, myId);
-  else tft.printf("ID %s\n", myId);
-  if (demoGroup) tft.print("Groep demo, stel groep in\n");
-  else tft.printf("Groep %02X%02X%02X%02X\n", groupId[0], groupId[1], groupId[2], groupId[3]);
-  tft.setTextColor(ST77XX_WHITE);
-  tft.printf("Verzonden %lu  Ontv. %lu\n", sentCount, recvCount);
-  tft.printf("RSSI %.0f  SNR %.1f\n", lastRssi, lastSnr);
-  tft.setTextColor(ST77XX_CYAN);
-  tft.printf("Van %s:\n", nameOf(lastFrom));
-  tft.setTextColor(ST77XX_WHITE);
-  tft.print(lastText.substring(0, 26 * 5));
+  canvas.fillScreen(ST77XX_BLACK);
+  canvas.setTextSize(1);
+  canvas.setCursor(0, 0);
+  canvas.setTextColor(ST77XX_YELLOW);
+  if (myName[0]) canvas.printf("%s  ID %s\n", myName, myId);
+  else canvas.printf("ID %s\n", myId);
+  if (demoGroup) canvas.print("Groep demo, stel groep in\n");
+  else canvas.printf("Groep %02X%02X%02X%02X\n", groupId[0], groupId[1], groupId[2], groupId[3]);
+  canvas.setTextColor(ST77XX_WHITE);
+  canvas.printf("Verzonden %lu  Ontv. %lu\n", sentCount, recvCount);
+  canvas.printf("RSSI %.0f  SNR %.1f\n", lastRssi, lastSnr);
+  canvas.setTextColor(ST77XX_CYAN);
+  canvas.printf("Van %s:\n", nameOf(lastFrom));
+  canvas.setTextColor(ST77XX_WHITE);
+  canvas.print(lastText.substring(0, 26 * 5));
 }
 
 void sendFrame(const uint8_t *frame, size_t len) {
@@ -429,9 +458,32 @@ void sendFrame(const uint8_t *frame, size_t len) {
   radio.startReceive();
 }
 
+// Non-blocking ACK queue: preserves 30 ms radio turnaround without stalling loop() / GNSS / button.
+struct PendingAck {
+  bool active;
+  uint32_t sendAt;
+  char packet[32];
+  size_t len;
+};
+PendingAck pendingAcks[4];
+
+void queueAck(const char *from, unsigned n) {
+  for (auto &a : pendingAcks) {
+    if (!a.active) {
+      int k = snprintf(a.packet, sizeof(a.packet), "A %s %s %u", myId, from, n);
+      if (k > 0 && (size_t)k < sizeof(a.packet)) {
+        a.len = (size_t)k;
+        a.sendAt = millis() + 30;
+        a.active = true;
+      }
+      return;
+    }
+  }
+}
+
 // Encrypts [counter][text packet] for our group; the group ID goes along unencrypted but authenticated.
-void transmit(const String &packet) {
-  size_t len = CTR_LEN + packet.length();
+void transmit(const char *packet, size_t packetLen) {
+  size_t len = CTR_LEN + packetLen;
   uint8_t frame[256], plain[256];
   if (len > sizeof(frame) - OVERHEAD) {
     Serial.printf("ERR packet too long\n");
@@ -441,12 +493,22 @@ void transmit(const String &packet) {
   if (txCtr == txCtrEnd) prefs.putUInt("ctr", txCtrEnd += CTR_BLOCK);
   memcpy(plain, &txCtr, CTR_LEN);  // little-endian on the ESP32
   txCtr++;
-  memcpy(plain + CTR_LEN, packet.c_str(), packet.length());
+  memcpy(plain + CTR_LEN, packet, packetLen);
   memcpy(frame, groupId, GID_LEN);
   esp_fill_random(frame + GID_LEN, NONCE_LEN);
   mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, len, frame + GID_LEN, NONCE_LEN, groupId, GID_LEN, plain,
                             frame + GID_LEN + NONCE_LEN, TAG_LEN, frame + GID_LEN + NONCE_LEN + len);
   sendFrame(frame, len + OVERHEAD);
+}
+
+void serviceAcks() {
+  const uint32_t now = millis();
+  for (auto &a : pendingAcks) {
+    if (a.active && (int32_t)(now - a.sendAt) >= 0) {
+      a.active = false;
+      transmit(a.packet, a.len);
+    }
+  }
 }
 
 // The replay table is saved per group: rejoining a group brings its counters back, so its old packets stay out.
@@ -527,30 +589,32 @@ bool alreadySeen(const char *from, unsigned n) {
   return false;
 }
 
-void handleRadio(const String &pkt) {
+void handleRadio(const char *pkt, size_t pktLen) {
+  if (!pktLen) return;
   float rssi = radio.getRSSI(), snr = radio.getSNR();
   char kind = pkt[0];
   char a[5] = "", b[5] = "";
   unsigned n = 0;
   int textAt = 0;
 
-  if (kind == 'M' && sscanf(pkt.c_str(), "M %4s %u %n", a, &n, &textAt) == 2 && textAt > 0) {
+  if (kind == 'M' && sscanf(pkt, "M %4s %u %n", a, &n, &textAt) == 2 && textAt > 0) {
     if (strcmp(a, myId) == 0) return;
-    delay(30);  // let the sender switch back to receive
-    transmit("A " + String(myId) + " " + a + " " + n);
+    queueAck(a, n);  // non-blocking 30 ms turnaround
     if (alreadySeen(a, n)) return;  // a retry whose ack got lost
     lastRssi = rssi;
     lastSnr = snr;
     strcpy(lastFrom, a);
-    lastText = pkt.substring(textAt);
+    lastText = pkt + textAt;
     for (unsigned i = 0; i < lastText.length(); i++)
       if ((uint8_t)lastText[i] < 0x20 || lastText[i] == 0x7F) lastText.setCharAt(i, ' ');  // keep one line per message on serial
     recvCount++;
-    prefs.putString("last", String(a) + " " + lastText);
+    char lastBuf[6 + MAX_TEXT];
+    snprintf(lastBuf, sizeof(lastBuf), "%s %s", a, lastText.c_str());
+    prefs.putString("last", lastBuf);
     Serial.printf("MSG %s %u %.0f %.1f %s\n", a, n, rssi, snr, lastText.c_str());
     screen = CHAT;
     drawScreen();
-  } else if (kind == 'A' && sscanf(pkt.c_str(), "A %4s %4s %u", a, b, &n) == 3 && strcmp(b, myId) == 0) {
+  } else if (kind == 'A' && sscanf(pkt, "A %4s %4s %u", a, b, &n) == 3 && strcmp(b, myId) == 0) {
     for (auto &p : outbox) {
       if (p.active && p.n == n) {
         p.active = false;
@@ -561,11 +625,11 @@ void handleRadio(const String &pkt) {
         drawScreen();
       }
     }
-  } else if (kind == 'R' && sscanf(pkt.c_str(), "R %4s %4s %u", a, b, &n) == 3 && strcmp(b, myId) == 0) {
+  } else if (kind == 'R' && sscanf(pkt, "R %4s %4s %u", a, b, &n) == 3 && strcmp(b, myId) == 0) {
     Serial.printf("READ %s %u\n", a, n);
-  } else if (kind == 'P' && sscanf(pkt.c_str(), "P %4s %n", a, &textAt) == 1 && textAt > 0 && strcmp(a, myId) != 0) {
+  } else if (kind == 'P' && sscanf(pkt, "P %4s %n", a, &textAt) == 1 && textAt > 0 && strcmp(a, myId) != 0) {
     char *end;
-    double plat = strtod(pkt.c_str() + textAt, &end), plon = strtod(end, nullptr);
+    double plat = strtod(pkt + textAt, &end), plon = strtod(end, nullptr);
     if (plat < -90 || plat > 90 || plon < -180 || plon > 180) return;
     Peer *slot = nullptr;
     for (auto &p : peers)
@@ -579,7 +643,7 @@ void handleRadio(const String &pkt) {
     peersDirty = true;
     if (isNew) saveState();
     nextReportAt = 0;  // report the new position right away
-  } else if (kind == 'F' && sscanf(pkt.c_str(), "F %4s", a) == 1 && strcmp(a, myId) != 0) {
+  } else if (kind == 'F' && sscanf(pkt, "F %4s", a) == 1 && strcmp(a, myId) != 0) {
     strcpy(flashFrom, a);
     flashUntil = millis() + FLASH_MS;
     Serial.printf("FINDME %s\n", a);
@@ -587,16 +651,30 @@ void handleRadio(const String &pkt) {
 }
 
 void toHex(const uint8_t *b, size_t n, char *out) {
-  for (size_t i = 0; i < n; i++) sprintf(out + 2 * i, "%02X", b[i]);
+  static const char HEX_LUT[16] = {'0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F'};
+  for (size_t i = 0; i < n; i++) {
+    out[2 * i]     = HEX_LUT[b[i] >> 4];
+    out[2 * i + 1] = HEX_LUT[b[i] & 0x0F];
+  }
   out[2 * n] = 0;
 }
 
+static inline int hexNibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  return -1;
+}
+
 bool fromHex(const char *s, uint8_t *out, size_t n) {
-  if (strlen(s) != 2 * n) return false;
-  for (size_t i = 0; i < 2 * n; i++)
-    if (!isxdigit((uint8_t)s[i])) return false;
-  for (size_t i = 0; i < n; i++) sscanf(s + 2 * i, "%2hhx", &out[i]);
-  return true;
+  for (size_t i = 0; i < n; i++) {
+    int hi = hexNibble(s[2 * i]);
+    if (hi < 0) return false;
+    int lo = hexNibble(s[2 * i + 1]);
+    if (lo < 0) return false;
+    out[i] = (uint8_t)((hi << 4) | lo);
+  }
+  return s[2 * n] == '\0';
 }
 
 void printLast() {
@@ -641,7 +719,7 @@ void receiveFrame(const uint8_t *frame, size_t len) {
   // safe: after a restart the outbox is empty, so a replayed ack does nothing, and a replayed position is
   // less than a minute old.
   if (strchr("MRF", text[CTR_LEN])) saveState();
-  handleRadio(String(text + CTR_LEN));
+  handleRadio(text + CTR_LEN, textLen - CTR_LEN);
 }
 
 void printGroup() {
@@ -777,6 +855,8 @@ struct SetupCallbacks : NimBLEServerCallbacks, NimBLECharacteristicCallbacks {
       server->disconnect(info.getConnHandle());
       return;
     }
+    // Request fast BLE connection interval (7.5-15 ms) for rapid pairing & GATT setup writes.
+    server->updateConnParams(info.getConnHandle(), 6, 12, 0, 200);
     wrote = false;
   }
 
@@ -861,6 +941,7 @@ struct SetupCallbacks : NimBLEServerCallbacks, NimBLECharacteristicCallbacks {
 void initBle() {
   snprintf(bleName, sizeof(bleName), "Buddy-%s", myId);
   NimBLEDevice::init(bleName);
+  NimBLEDevice::setMTU(256);  // fit friends & presets in a single ATT write instead of 20-byte chunks
   NimBLEDevice::setSecurityAuth(true, false, true);  // bonding, no MITM protection (Just Works), Secure Connections
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
   bleServer = NimBLEDevice::createServer();
@@ -956,7 +1037,9 @@ void serviceSetup() {
 }
 
 void sendFindMe() {
-  transmit("F " + String(myId));
+  char pkt[16];
+  int k = snprintf(pkt, sizeof(pkt), "F %s", myId);
+  if (k > 0) transmit(pkt, (size_t)k);
   Serial.printf("FINDSENT\n");
 }
 
@@ -1062,7 +1145,9 @@ void handleSerial(const String &line) {
     }
     Serial.printf("ERR outbox full %u\n", n);
   } else if (sscanf(line.c_str(), "READ %4s %u", from, &n) == 2) {
-    transmit("R " + String(myId) + " " + from + " " + n);
+    char pkt[32];
+    int k = snprintf(pkt, sizeof(pkt), "R %s %s %u", myId, from, n);
+    if (k > 0) transmit(pkt, (size_t)k);
   } else if (line == "FINDME") {
     sendFindMe();
   } else if (line == "SETPOS off") {
@@ -1085,17 +1170,21 @@ void handleSerial(const String &line) {
 
 void setup() {
   Serial.begin(115200);
-  delay(1500);
+  // Wait briefly for USB CDC without stalling 1.5 s on every boot.
+  uint32_t serialWait = millis();
+  while (!Serial && millis() - serialWait < 200) delay(5);
 
   pinMode(VEXT_EN, OUTPUT);
   digitalWrite(VEXT_EN, HIGH);
   pinMode(TFT_BL, OUTPUT);
   digitalWrite(TFT_BL, HIGH);
-  delay(50);
+  delay(20);
   tftSpi.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
   tft.initR(INITR_MINI160x80_PLUGIN);
+  tft.setSPISpeed(27000000);  // 27 MHz SPI instead of default slow clock
   tft.setRotation(1);
   tft.fillScreen(ST77XX_BLACK);
+  frameDrawn = false;
 
   uint64_t mac = ESP.getEfuseMac();
   snprintf(myId, sizeof(myId), "%02X%02X", (uint8_t)(mac >> 32), (uint8_t)(mac >> 40));
@@ -1113,11 +1202,12 @@ void setup() {
 
   pinMode(GNSS_RST, OUTPUT);
   digitalWrite(GNSS_RST, HIGH);
+  gnssSerial.setRxBufferSize(1024);
   gnssSerial.begin(115200, SERIAL_8N1, GNSS_RX, GNSS_TX);
   pinMode(LED_PIN, OUTPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
-  Wire.begin(ACCEL_SDA, ACCEL_SCL, 100000);
-  Wire.setTimeOut(20);  // a missing sensor costs at most a few ms per report
+  Wire.begin(ACCEL_SDA, ACCEL_SCL, 400000);
+  Wire.setTimeOut(5);  // fast probe when no tilt sensor is attached
   accelBegin();
   Serial.printf("ID %s\n", myId);
 
@@ -1153,7 +1243,16 @@ void setup() {
 void serviceOutbox();
 
 void serviceLocation() {
-  while (gnssSerial.available()) gps.encode(gnssSerial.read());
+  int avail = gnssSerial.available();
+  if (avail > 0) {
+    uint8_t buf[128];
+    while (avail > 0) {
+      int n = gnssSerial.read(buf, avail > (int)sizeof(buf) ? (int)sizeof(buf) : avail);
+      if (n <= 0) break;
+      for (int i = 0; i < n; i++) gps.encode((char)buf[i]);
+      avail -= n;
+    }
+  }
 
   // USER button. Short press: next screen, through locate, chat and each preset message.
   // Long press: send the preset on screen, or elsewhere ask the other board to flash.
@@ -1201,7 +1300,9 @@ void serviceLocation() {
   int own = ownPos(lat, lon);
   // On the demo group anyone can read positions, so only test positions go out there.
   if ((own == 2 || (own == 1 && !demoGroup)) && (int32_t)(millis() - nextPosAt) >= 0) {
-    transmit("P " + String(myId) + " " + String(lat, 6) + " " + String(lon, 6));
+    char pkt[48];
+    int k = snprintf(pkt, sizeof(pkt), "P %s %.6f %.6f", myId, lat, lon);
+    if (k > 0) transmit(pkt, (size_t)k);
     nextPosAt = millis() + POS_EVERY_MS + random(0, 3000);
   }
 
@@ -1244,6 +1345,7 @@ void loop() {
     else if (state != RADIOLIB_ERR_CRC_MISMATCH) Serial.printf("ERR radio rx %d\n", state);
   }
 
+  serviceAcks();
   serviceLocation();
   serviceOutbox();
   serviceSetup();
@@ -1264,7 +1366,9 @@ void serviceOutbox() {
     drawScreen();
     return;
   }
-  transmit("M " + String(myId) + " " + next->n + " " + next->text);
+  char pkt[220];
+  int k = snprintf(pkt, sizeof(pkt), "M %s %u %s", myId, next->n, next->text.c_str());
+  if (k > 0) transmit(pkt, (size_t)k < sizeof(pkt) ? (size_t)k : sizeof(pkt) - 1);
   if (next->tries++ == 0) {
     Serial.printf("SENT %u\n", next->n);
     sentCount++;

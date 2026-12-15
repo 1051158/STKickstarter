@@ -14,6 +14,7 @@
 
 static lv_obj_t *left_label;
 static int shown_state = -1;   // 0 closed, 1 open, 2 phone connected
+static uint32_t shown_secs = UINT32_MAX;
 
 static int state_now() { return !core_setup_open() ? 0 : core_setup_client() ? 2 : 1; }
 
@@ -24,6 +25,8 @@ static void back(lv_event_t *) { ui_show(Screen::Groep); }
 static void set_left() {
   if (!left_label) return;
   const uint32_t s = core_setup_seconds_left();
+  if (s == shown_secs) return;
+  shown_secs = s;
   char buf[24];
   snprintf(buf, sizeof(buf), "Nog %lu:%02lu open", (unsigned long)(s / 60), (unsigned long)(s % 60));
   lv_label_set_text(left_label, buf);
@@ -40,6 +43,7 @@ static lv_obj_t *centred(lv_obj_t *c, const char *t, const lv_font_t *f, uint32_
 
 void screen_koppel(lv_obj_t *c) {
   shown_state = state_now();
+  shown_secs = UINT32_MAX;
   left_label = nullptr;
   th_title(c, "Koppel telefoon", 12);
 
