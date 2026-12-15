@@ -1,16 +1,20 @@
-import { TextStyle } from 'react-native';
+import type { CSSProperties } from 'react';
 
 export const colors = {
   text: '#FFFFFF',
   textSecondary: '#A4A4A4',
   error: '#FFB4B4',
   glass: 'rgba(251, 252, 253, 0.16)',
+  glassMuted: 'rgba(251, 252, 253, 0.08)',
   glassActive: 'rgba(251, 252, 253, 0.26)',
   glassBorder: 'rgba(255, 255, 255, 0.2)',
   focusBorder: 'rgba(255, 255, 255, 0.7)',
+  danger: '#FF4B6E',
+  dangerBg: 'rgba(255, 75, 110, 0.14)',
+  dangerBorder: 'rgba(255, 75, 110, 0.55)',
+  defaultAvatar: '#7C6CE8',
 };
 
-// CSS gradients, passed through as `backgroundImage` by react-native-web.
 export const gradients = {
   background: [
     'radial-gradient(70% 35% at 0% 38%, rgba(30, 60, 230, 0.9) 0%, rgba(30, 60, 230, 0) 100%)',
@@ -40,8 +44,11 @@ export const size = {
   maxWidth: 393,
   input: 320,
   control: 58,
+  presetRow: 52,
   button: 175,
   circle: 150,
+  avatar: 116,
+  avatarBadge: 34,
   navItemWidth: 80,
   navItemHeight: 46,
   iconSmall: 14,
@@ -52,14 +59,14 @@ export const size = {
 const family = '-apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
 
 export const font = {
-  title: { fontFamily: family, fontSize: 40, lineHeight: 48, fontWeight: '400' },
-  subtitle: { fontFamily: family, fontSize: 14, lineHeight: 17, fontWeight: '400' },
-  body: { fontFamily: family, fontSize: 16, lineHeight: 19, fontWeight: '400' },
-  button: { fontFamily: family, fontSize: 16, lineHeight: 19, fontWeight: '600' },
-  label: { fontFamily: family, fontSize: 12, lineHeight: 15, fontWeight: '400' },
-  nav: { fontFamily: family, fontSize: 12, lineHeight: 15, fontWeight: '300' },
-  pin: { fontFamily: family, fontSize: 28, lineHeight: 34, fontWeight: '700' },
-} satisfies Record<string, TextStyle>;
+  title: { fontFamily: family, fontSize: 40, lineHeight: '48px', fontWeight: 400 },
+  subtitle: { fontFamily: family, fontSize: 14, lineHeight: '17px', fontWeight: 400 },
+  body: { fontFamily: family, fontSize: 16, lineHeight: '19px', fontWeight: 400 },
+  button: { fontFamily: family, fontSize: 16, lineHeight: '19px', fontWeight: 600 },
+  label: { fontFamily: family, fontSize: 12, lineHeight: '15px', fontWeight: 400 },
+  nav: { fontFamily: family, fontSize: 12, lineHeight: '15px', fontWeight: 300 },
+  pin: { fontFamily: family, fontSize: 28, lineHeight: '34px', fontWeight: 700 },
+} satisfies Record<string, CSSProperties>;
 
 export const layout = {
   borderWidth: 1,

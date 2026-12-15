@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { Room, supabase } from '../lib/supabase';
+import { createRoom, joinRoom, Room } from '../lib/supabase';
 import { Button, ErrorText, Field, SegmentedControl, Title } from '../ui';
 
 const modes = ['Join', 'Create'] as const;
-type Props = { displayName: string; onOpened: (room: Room) => void };
+type Props = { displayName: string; onOpened: (room: Room, created: boolean) => void };
 
 export default function GroupsScreen({ displayName, onOpened }: Props) {
   const [mode, setMode] = useState<(typeof modes)[number]>('Join');
@@ -18,14 +18,17 @@ export default function GroupsScreen({ displayName, onOpened }: Props) {
   async function submit() {
     setLoading(true);
     setError(null);
-    const { data, error } = join
-      ? await supabase.rpc('join_room', { p_name: name.trim(), p_pin: pin, p_display_name: displayName })
-      : await supabase.rpc('create_room', { p_name: name.trim(), p_display_name: displayName });
-    setLoading(false);
-    if (error) return setError(error.message);
-    const room = data as Room | null;
-    if (!room?.id) return setError('Group not found. Check the name and PIN.');
-    onOpened(room);
+    try {
+      const room = join
+        ? await joinRoom(name.trim(), pin, displayName)
+        : await createRoom(name.trim(), displayName);
+      setLoading(false);
+      if (!room?.id) return setError('Group not found. Check the name and PIN.');
+      onOpened(room, !join);
+    } catch (e) {
+      setLoading(false);
+      setError((e as Error).message);
+    }
   }
 
   return (

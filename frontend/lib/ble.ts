@@ -78,9 +78,18 @@ function friendsText(friends: Friend[]): string {
     .join('\n');
 }
 
-const hexBytes = (hex: string) => new Uint8Array(hex.match(/../g)!.map((b) => parseInt(b, 16)));
+const encoder = new TextEncoder();
 
-const ascii = (text: string) => new TextEncoder().encode(text);
+function hexBytes(hex: string): Uint8Array {
+  const len = hex.length >> 1;
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = parseInt(hex.slice(i << 1, (i << 1) + 2), 16);
+  }
+  return out;
+}
+
+const ascii = (text: string) => encoder.encode(text);
 
 export type Session = {
   deviceId: string;
