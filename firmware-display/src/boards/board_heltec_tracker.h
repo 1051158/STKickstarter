@@ -23,7 +23,7 @@
  *   VCC 3V3, GND             (add 10 uF + 100 nF decoupling at module VCC/GND; close J1 if module has a 662K LDO)
  *
  * Still free: 43. Used by the LoRa firmware: 5/6 (tilt), 8-14 (radio),
- * 33-36 (GNSS), 3 (Vext), 18 (LED), 0 (USER button).
+ * 33-36 (GNSS), 3 (Vext), 18 (LED), 0 (USER button), 1/2 (battery voltage).
  */
 #define BOARD_NAME "Heltec Wireless Tracker"
 
@@ -61,7 +61,27 @@
 // ---- board ----
 #define PIN_BUTTON    0    // USER: hold 3 s = phone pairing, hold 10 s = reset the screen settings
 
-#define PIN_VEXT_CTRL      3    // HIGH = power for GNSS + built-in TFT (V1.1)
+#define PIN_VEXT_CTRL      3    // HIGH = power for GNSS + GNSS LNA + built-in TFT (V1.1)
 #define PIN_BUILTIN_TFT_CS  38  // built-in 0.96" TFT (shares CLK 41, MOSI 42, DC 40)
 #define PIN_BUILTIN_TFT_RST 39
 #define PIN_BUILTIN_TFT_BL  21
+
+// ---- power (hal/power) ----
+// Battery: VBAT -> 390k/100k divider -> GPIO 1, switched on by GPIO 2 (V1.1 only,
+// active HIGH; driven through the internal pull-up like Meshtastic's
+// ADC_USE_PULLUP). Factor 4.9 * 1.045 and 2.5 dB attenuation from Meshtastic
+// variants/esp32s3/heltec_wireless_tracker/variant.h (calibrated on real boards).
+#define POWER_HAS_VBAT     1
+#define PIN_VBAT_ADC       1
+#define PIN_VBAT_CTRL      2
+#define VBAT_DIVIDER       (4.9f * 1.045f)
+#define PIN_LORA_DIO1      14   // SX1262 IRQ: light-sleep wake source
+#define PIN_LORA_NSS       8
+// VEXT may only be cut (GNSS duty cycling) when the built-in TFT has its own
+// chip-select: with CS1 on 38 it is the touch screen's CS and would keep
+// phantom-powering the unpowered panel through its ESD diodes.
+#if BUILTIN_STATUS && !defined(BUILTIN_SCREEN)
+#define POWER_CAN_GATE_VEXT 1
+#else
+#define POWER_CAN_GATE_VEXT 0
+#endif

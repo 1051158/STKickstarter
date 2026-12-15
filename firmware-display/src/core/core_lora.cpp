@@ -38,6 +38,9 @@
 #include <limits.h>
 #include "core.h"
 #include "hal/display.h"
+#include "hal/power.h"
+#include "boards/board.h"
+#include <driver/gpio.h>
 #include <mbedtls/gcm.h>
 #include <SPI.h>
 #include <RadioLib.h>
@@ -112,6 +115,23 @@
 #define MAX_SENDERS 16
 #define SAVE_EVERY_MS 60000     // flash wears out after ~100k erases, so changes wait up to a minute
 #define SAVE_MAX_DEFER_MS 300000  // defer lazy NVS saves while touch is active, up to 5 min max
+
+// Power (hal/power). Position interval adapts to motion; the GNSS can be duty cycled while the screen sleeps.
+// Peers mark a position stale after 120 s (screen_kompas), so a standing board still sends often enough that
+// two lost packets in a row don't make it look stale.
+#define POS_STILL_BAL_MS 40000     // standing still, balanced mode
+#define POS_STILL_ULTRA_MS 55000   // standing still, ultra mode
+#define STILL_AFTER_MS 60000       // no motion this long = standing still
+#define MOTION_G 0.06f             // ADXL345 change (|dx|+|dy|+|dz| in g) between two samples that counts as motion
+#define MOTION_SAMPLE_MS 500       // ADXL345 sample period while awake ...
+#define MOTION_SAMPLE_SLEEP_MS 2000  // ... and while the screen sleeps
+#define STILL_FIX_MAX_MS 600000    // GNSS duty/off + ADXL345 says we haven't moved: the last good fix stands 10 min
+#define GNSS_GOOD_HOLD_MS 3000     // duty cycle: good fixes this long (settled) before the GNSS goes off again
+#define GNSS_MAX_SEARCH_MS 90000   // ... or give up after this (cold start, indoors) and try again later
+#define GNSS_OFF_MOVING_MS 20000   // GNSS off time while moving
+#define GNSS_OFF_STILL_MS 45000    // ... standing still without ADXL345 (we can't tell whether we moved)
+#define GNSS_OFF_STILL_ACCEL_MS 300000  // ... standing still, ADXL345 watching: the still fix covers it
+#define GNSS_OFF_NOFIX_MS 120000   // ... after a search that found nothing
 
 // Built-in demo group, used until a group is set over Bluetooth or serial. Its key is public, so on it the board
 // sends no real GPS positions.
@@ -240,6 +260,12 @@ struct RadioRxItem {
 static TaskHandle_t radioTaskHandle = nullptr;
 static QueueHandle_t radioTxQ = nullptr;
 static QueueHandle_t radioRxQ = nullptr;
+// Held by the radio task while it talks to the SX1262, and by core_light_sleep_begin() for the whole light
+// sleep: the other core is stalled at an arbitrary point by esp_light_sleep_start(), never mid-SPI this way.
+static SemaphoreHandle_t radioLock = nullptr;
+static volatile bool radioTxBusy = false;   // a transmission is on air (radio task's txActive)
+static volatile uint32_t radioToaTotalMs = 0;
+static volatile uint32_t radioRxCount = 0;
 static std::atomic<uint32_t> radioTxCount{0};
 static std::atomic<uint32_t> radioTxFail{0};
 static std::atomic<uint32_t> radioTxTimeout{0};
@@ -268,11 +294,12 @@ static void radioTask(void *) {
       int32_t rem = (int32_t)(txDeadline - millis());
       waitTicks = rem > 0 ? pdMS_TO_TICKS((uint32_t)rem) : 0;
     } else {
-      waitTicks = pdMS_TO_TICKS(50);
+      waitTicks = pdMS_TO_TICKS(500);   // DIO1 and sendFrame() notify; this is only a safety net
     }
 
     uint32_t bits = 0;
     xTaskNotifyWait(0, RADIO_NOTIFY_DIO1 | RADIO_NOTIFY_TXQ, &bits, waitTicks);
+    xSemaphoreTake(radioLock, portMAX_DELAY);
 
     if (txActive) {
       bool done = false;
@@ -282,6 +309,7 @@ static void radioTask(void *) {
           uint32_t toa = millis() - txStartMs;
           radioLastToaMs.store(toa, std::memory_order_relaxed);
           if (toa > radioMaxToaMs.load(std::memory_order_relaxed)) radioMaxToaMs.store(toa, std::memory_order_relaxed);
+          radioToaTotalMs += toa;
           radioTxCount.fetch_add(1, std::memory_order_relaxed);
           done = true;
         }
@@ -306,7 +334,9 @@ static void radioTask(void *) {
         rx.rssi = radio.getRSSI();
         rx.snr = radio.getSNR();
         radio.startReceive();
+        radioRxCount++;
         if (radioRxQ) xQueueSend(radioRxQ, &rx, 0);
+        power_wake();   // loop() may be idling in SLEEP: handle the frame now
       }
     }
 
@@ -323,8 +353,14 @@ static void radioTask(void *) {
         txDeadline = txStartMs + (toaMs * 5u) / 4u + 100u;
       }
     }
+    radioTxBusy = txActive;
+    xSemaphoreGive(radioLock);
   }
 }
+
+uint8_t accelAddr = 0;  // 0 when no ADXL345 answered
+uint32_t motionAt = 0;  // last motion seen by the ADXL345 or GPS speed (0: never)
+bool stillFixOk(uint32_t now);
 
 // Own position: 2 = test position, 1 = GNSS fix, 0 = unknown
 int ownPos(double &lat, double &lon) {
@@ -338,7 +374,9 @@ int ownPos(double &lat, double &lon) {
     fixLon = gps.location.lng();
     fixAt = millis() | 1;
   }
-  if (fixAt && (int32_t)(millis() - fixAt) < KEEP_FIX_MS) {  // signed: fixAt can be 1 ms ahead (| 1)
+  // KEEP_FIX_MS as before; only with the GNSS duty cycled/off and the ADXL345 confirming we stood still since
+  // the fix does that fix stand longer (stillFixOk).
+  if (fixAt && ((int32_t)(millis() - fixAt) < KEEP_FIX_MS || stillFixOk(millis()))) {  // signed: fixAt can be 1 ms ahead (| 1)
     lat = fixLat;
     lon = fixLon;
     return 1;
@@ -557,6 +595,7 @@ void handleRadio(const char *pkt, size_t pktLen) {
     prefs.putString("last", lastBuf);
     Serial.printf("MSG %s %u %.0f %.1f %s\n", a, n, rssi, snr, lastText.c_str());
     incoming = true;
+    power_note_activity(PowerWake::MESSAGE);   // light the screen for it
     drawScreen();
   } else if (kind == 'A' && sscanf(pkt, "A %4s %4s %u", a, b, &n) == 3 && strcmp(b, myId) == 0) {
     for (auto &p : outbox) {
@@ -592,6 +631,7 @@ void handleRadio(const char *pkt, size_t pktLen) {
     strcpy(flashFrom, a);
     flashUntil = millis() + FLASH_MS;
     Serial.printf("FINDME %s\n", a);
+    power_note_activity(PowerWake::FINDME);
     drawScreen();
   }
 }
@@ -815,9 +855,9 @@ struct SetupCallbacks : NimBLEServerCallbacks, NimBLECharacteristicCallbacks {
     bool writer = info.getConnHandle() == unlockedConn;  // only the unlocked connection can have written
     if (writer) unlockedConn = BLE_HS_CONN_HANDLE_NONE;
     // A long read's follow-up parts skip onRead and send the stored value, so don't leave it for the next client.
-    nameChr->setValue("");
-    friendsChr->setValue("");
-    presetsChr->setValue("");
+    if (nameChr) nameChr->setValue("");
+    if (friendsChr) friendsChr->setValue("");
+    if (presetsChr) presetsChr->setValue("");
     if (wrote && writer) bleEvent(EV_CLOSE);
   }
 
@@ -889,8 +929,15 @@ struct SetupCallbacks : NimBLEServerCallbacks, NimBLECharacteristicCallbacks {
   }
 } setupCallbacks;
 
+// Bluetooth runs only while the setup window is open: the controller (and ~50 KB of heap) is off the rest of
+// the time. The GATT table is built the same way every time, so its handles never change and paired clients'
+// caches stay valid; bonds live in NVS and survive deinit.
+static bool bleUp = false;
+static uint32_t bleDeinitAt = 0;   // closeSetup(): stop the stack once the client has gone (0: not pending)
+
 void initBle() {
-  snprintf(bleName, sizeof(bleName), "Buddy-%s", myId);
+  if (bleUp) return;
+  const uint32_t t0 = millis();
   NimBLEDevice::init(bleName);
   NimBLEDevice::setMTU(256);  // fit friends & presets in a single ATT write instead of 20-byte chunks
   NimBLEDevice::setSecurityAuth(true, false, true);  // bonding, no MITM protection (Just Works), Secure Connections
@@ -918,10 +965,31 @@ void initBle() {
   adv->setName(bleName);
   adv->addServiceUUID(SETUP_SVC);  // doesn't fit next to the name, so it goes in the scan response
   adv->enableScanResponse(true);
+  bleUp = true;
+  Serial.printf("# ble: on (%lu ms)\n", (unsigned long)(millis() - t0));
+}
+
+void deinitBle() {
+  if (!bleUp) return;
+  NimBLEDevice::deinit(true);   // stops the host, disables + deinits the controller, deletes server/services
+  bleServer = nullptr;
+  unlockChr = groupChr = nameChr = friendsChr = presetsChr = nullptr;
+  bleUp = false;
+  bleDeinitAt = 0;
+  Serial.printf("# ble: off\n");
+}
+
+// After closeSetup(): give the client a moment to disconnect, then switch the stack off.
+void serviceBle() {
+  if (setupOpen || !bleUp || !bleDeinitAt) return;
+  const uint32_t age = millis() - bleDeinitAt;
+  if ((age >= 300 && (!bleServer || bleServer->getConnectedCount() == 0)) || age >= 3000) deinitBle();
 }
 
 // Opens the window, or keeps it open for another 2 minutes. Advertising starts in serviceSetup().
 void openSetup() {
+  bleDeinitAt = 0;
+  initBle();
   if (!setupOpen) {
     setupCode = esp_random() % 1000000;
     taskENTER_CRITICAL(&bleMux);
@@ -933,6 +1001,8 @@ void openSetup() {
     setupOpen = true;
   }
   setupUntil = millis() + SETUP_OPEN_MS;
+  power_hold(POWER_HOLD_SETUP, true);
+  power_note_activity(PowerWake::SETUP);
   Serial.printf("SETUP open\n");
   drawScreen();
 }
@@ -941,8 +1011,12 @@ void closeSetup() {
   if (!setupOpen) return;
   setupOpen = false;
   unlockedConn = BLE_HS_CONN_HANDLE_NONE;
-  NimBLEDevice::stopAdvertising();
-  for (uint16_t h : bleServer->getPeerDevices()) bleServer->disconnect(h);
+  if (bleUp) {
+    NimBLEDevice::stopAdvertising();
+    for (uint16_t h : bleServer->getPeerDevices()) bleServer->disconnect(h);
+    bleDeinitAt = millis() | 1;
+  }
+  power_hold(POWER_HOLD_SETUP, false);
   Serial.printf("SETUP closed\n");
   drawScreen();
 }
@@ -994,8 +1068,6 @@ void sendFindMe() {
   Serial.printf("FINDSENT\n");
 }
 
-uint8_t accelAddr = 0;  // 0 when no ADXL345 answered
-
 uint8_t accelRead(uint8_t reg, uint8_t *buf, uint8_t n) {
   Wire.beginTransmission(accelAddr);
   Wire.write(reg);
@@ -1017,7 +1089,7 @@ void accelBegin() {
     uint8_t id = 0;
     if (accelRead(0x00, &id, 1) == 1 && id == 0xE5) {  // DEVID
       accelWrite(0x31, 0x08);                           // DATA_FORMAT: full resolution, +-2 g, 256 per g
-      accelWrite(0x2C, 0x0A);                           // BW_RATE: 100 Hz
+      accelWrite(0x2C, 0x17);                           // BW_RATE: low-power mode, 12.5 Hz (~34 uA instead of 140 uA)
       accelWrite(0x2D, 0x08);                           // POWER_CTL: measure
       Serial.printf("# tilt sensor ADXL345 at 0x%02X\n", addr);
       return;
@@ -1145,6 +1217,206 @@ void handleSerial(const String &line) {
   }
 }
 
+// ---- GNSS power (policy from hal/power: PWR GPS always|duty|off) ----
+// The UC6580 has no documented software standby command (Unicore's NMEA set has $CFGSYS/$CFGMSG/$RESET, and
+// Meshtastic implements no UC6580 sleep either), so the only proven way to stop it on this board is VEXT
+// (GPIO 3), which also powers the GNSS LNA and the built-in TFT. Per Meshtastic's variant notes VEXT feeds the
+// UC6580's V_DET, VDD_IO and DCDC_IN, not its backup supply, so a hot start should survive; the measured time
+// to fix after every power-up is in PWR STAT ("ttff") to confirm it on the real board.
+// $CFGSYS restarts the receiver, so it goes once per boot. The NMEA trimming after it (GSV, GSA and the TXT
+// notices off: TinyGPS++ only needs RMC + GGA) is the same set Meshtastic sends, repeated after each power-up.
+enum : uint8_t { GNSS_CONT = 0, GNSS_SEARCH = 1, GNSS_OFF = 2 };
+static const char *const GNSS_TRIM[] = {"$CFGMSG,0,3,0\r\n", "$CFGMSG,0,2,0\r\n", "$CFGMSG,6,0,0\r\n",
+                                        "$CFGMSG,6,1,0\r\n"};
+static bool gnssRunning = false;   // VEXT on, UART up, out of reset
+static bool gnssInReset = false;   // VEXT on but held in reset (PWR GPS off while the screen is on)
+static bool gnssSysSent = false;
+static bool gnssTtffPending = false;
+static uint8_t gnssPhase = GNSS_CONT, gnssCfgStep = 0;
+static uint32_t gnssOnAt = 0, gnssCharsAtOn = 0, gnssCfgAt = 0, gnssGoodSince = 0, gnssSearchAt = 0;
+static uint32_t gnssOffAt = 0, gnssOffUntil = 0, gnssOnTotalMs = 0, gnssTtffMs = 0;
+
+static void gnssRun() {
+  if (gnssRunning) return;
+  pinMode(GNSS_RST, OUTPUT);
+  digitalWrite(GNSS_RST, HIGH);
+  gnssSerial.setRxBufferSize(1024);
+  gnssSerial.begin(115200, SERIAL_8N1, GNSS_RX, GNSS_TX);
+  gnssRunning = true;
+  gnssInReset = false;
+  gnssOnAt = millis();
+  gnssCharsAtOn = gps.charsProcessed();
+  gnssCfgStep = 0;
+  gnssCfgAt = 0;
+  gnssGoodSince = 0;
+  gnssTtffPending = true;
+}
+
+// powerGoesOff: VEXT is about to drop, so no pin may stay high (it would feed the chip through its pins).
+// Otherwise the GNSS is held in reset with VEXT on.
+static void gnssHalt(bool powerGoesOff) {
+  if (gnssRunning) {
+    gnssOnTotalMs += millis() - gnssOnAt;
+    gnssSerial.end();
+    gnssRunning = false;
+  }
+  pinMode(GNSS_TX, INPUT);   // our TX idles high
+  if (powerGoesOff) {
+    pinMode(GNSS_RST, INPUT);
+    gnssInReset = false;
+  } else {
+    pinMode(GNSS_RST, OUTPUT);
+    digitalWrite(GNSS_RST, LOW);
+    gnssInReset = true;
+  }
+}
+
+static bool isMoving() { return motionAt && millis() - motionAt < STILL_AFTER_MS; }
+
+// Standing still with the GNSS duty cycled or off: a good fix stays our position for STILL_FIX_MAX_MS as long
+// as the ADXL345 saw no motion since. With the GNSS always on, KEEP_FIX_MS applies unchanged.
+bool stillFixOk(uint32_t now) {
+  if (!accelAddr || !fixAt || power_gps_policy() == GpsPolicy::ALWAYS) return false;
+  if (motionAt && (int32_t)(motionAt - fixAt) >= 0) return false;   // moved since the fix
+  return (int32_t)(now - fixAt) < STILL_FIX_MAX_MS;
+}
+
+static uint32_t posInterval() {
+  const PowerMode m = power_mode();
+  if (m == PowerMode::PERF || isMoving()) return POS_EVERY_MS;
+  return m == PowerMode::ULTRA ? POS_STILL_ULTRA_MS : POS_STILL_BAL_MS;
+}
+
+// Motion from the ADXL345 (change between two samples) and from GPS speed.
+static void serviceMotion() {
+  static float last[3];
+  static bool have = false;
+  static uint32_t sampleAt = 0;
+  const uint32_t now = millis();
+  if (now - sampleAt < (power_is_sleeping() ? MOTION_SAMPLE_SLEEP_MS : MOTION_SAMPLE_MS)) return;
+  sampleAt = now;
+  const bool wasMoving = isMoving();
+  uint8_t b[6];
+  if (accelAddr && accelRead(0x32, b, 6) == 6) {
+    const float a[3] = {(int16_t)(b[0] | b[1] << 8) / 256.0f, (int16_t)(b[2] | b[3] << 8) / 256.0f,
+                        (int16_t)(b[4] | b[5] << 8) / 256.0f};
+    if (have && fabsf(a[0] - last[0]) + fabsf(a[1] - last[1]) + fabsf(a[2] - last[2]) > MOTION_G) motionAt = now | 1;
+    memcpy(last, a, sizeof(last));
+    have = true;
+  }
+  if (gnssRunning && gps.speed.isValid() && gps.speed.age() < 3000 && gps.speed.kmph() > WALKING_KMH)
+    motionAt = now | 1;
+  // Started walking: tell the others soon instead of after the slow standing-still interval.
+  if (!wasMoving && isMoving() && (int32_t)(nextPosAt - (now + 1000)) > 0) nextPosAt = now + 1000;
+}
+
+static void gnssDutyOff(uint32_t now, uint32_t offMs) {
+  gnssHalt(true);
+  if (!power_vext_set(false)) {   // refused (screen woke, built-in on): keep searching/tracking
+    gnssRun();
+    return;
+  }
+  gnssPhase = GNSS_OFF;
+  gnssOffAt = now;
+  gnssOffUntil = now + offMs;
+}
+
+static void serviceGnssPower() {
+  const uint32_t now = millis();
+  if (gnssRunning) {
+    // A good fix that arrived after this power-up (its age is younger than the power-up).
+    const bool good = gps.location.isValid() && gps.location.age() < 2000 && gps.location.age() < now - gnssOnAt &&
+                      gps.hdop.isValid() && gps.hdop.hdop() <= MAX_HDOP;
+    if (good) {
+      if (!gnssGoodSince) gnssGoodSince = now | 1;
+      if (gnssTtffPending) {
+        gnssTtffMs = now - gnssOnAt;
+        gnssTtffPending = false;
+        Serial.printf("# gnss: good fix %lu ms after power-up\n", (unsigned long)gnssTtffMs);
+      }
+    } else {
+      gnssGoodSince = 0;
+    }
+    // Configure once it talks, so it has finished starting up.
+    if (gnssCfgStep <= 4 && gps.charsProcessed() > gnssCharsAtOn && (int32_t)(now - gnssCfgAt) >= 0) {
+      if (gnssCfgStep == 0) {
+        if (!gnssSysSent) {
+          gnssSerial.print(GNSS_CONFIG);
+          gnssSysSent = true;
+          gnssCfgAt = now + 750;   // it restarts itself to apply this
+        }
+      } else {
+        gnssSerial.print(GNSS_TRIM[gnssCfgStep - 1]);
+        gnssCfgAt = now + 250;
+      }
+      gnssCfgStep++;
+    }
+  }
+
+  const bool vext = power_vext_on();
+  if (!vext && (gnssRunning || gnssInReset)) gnssHalt(true);   // cut elsewhere (battery cut-off)
+  const GpsPolicy pol = power_gps_policy();
+  const bool asleep = power_is_sleeping();
+
+  if (pol == GpsPolicy::ALWAYS || (pol == GpsPolicy::DUTY && (!asleep || !power_vext_can_gate()) &&
+                                   gnssPhase != GNSS_OFF)) {
+    gnssPhase = GNSS_CONT;
+    if (!vext) power_vext_set(true);   // core_vext_changed() starts the GNSS
+    else if (!gnssRunning) gnssRun();
+    return;
+  }
+  if (pol == GpsPolicy::OFF) {
+    gnssPhase = GNSS_OFF;
+    if (asleep && vext && power_vext_can_gate()) {
+      gnssHalt(true);
+      power_vext_set(false);
+    } else if (vext && !gnssInReset) {
+      gnssHalt(false);   // screen on: VEXT stays (built-in TFT, shared SPI), the GNSS waits in reset
+    }
+    return;
+  }
+
+  // DUTY while the screen sleeps: search until a settled good fix, send it, switch off, look again later.
+  switch (gnssPhase) {
+    case GNSS_CONT:
+      gnssPhase = GNSS_SEARCH;
+      gnssSearchAt = gnssRunning ? gnssOnAt : now;
+      if (!gnssRunning) vext ? gnssRun() : (void)power_vext_set(true);
+      break;
+    case GNSS_SEARCH:
+      if (!gnssRunning) {
+        vext ? gnssRun() : (void)power_vext_set(true);
+        gnssSearchAt = now;
+      } else if (gnssGoodSince && now - gnssGoodSince >= GNSS_GOOD_HOLD_MS) {
+        double la, lo;
+        ownPos(la, lo);    // takes the settled fix into fixLat/fixLon/fixAt
+        nextPosAt = now;   // serviceLocation() sends it right after this, before it goes stale
+        gnssDutyOff(now, isMoving() ? GNSS_OFF_MOVING_MS : accelAddr ? GNSS_OFF_STILL_ACCEL_MS : GNSS_OFF_STILL_MS);
+      } else if (now - gnssSearchAt >= GNSS_MAX_SEARCH_MS) {
+        Serial.printf("# gnss: no fix in %lu s, retry later\n", (unsigned long)(GNSS_MAX_SEARCH_MS / 1000));
+        gnssDutyOff(now, GNSS_OFF_NOFIX_MS);
+      }
+      break;
+    case GNSS_OFF:
+      if (vext) {   // the screen woke and went back to sleep: VEXT is on again
+        gnssPhase = GNSS_SEARCH;
+        gnssSearchAt = now;
+        gnssRun();
+        break;
+      }
+      // Moving again: look sooner than the standing-still off time.
+      if (motionAt && (int32_t)(motionAt - gnssOffAt) > 0 &&
+          (int32_t)(gnssOffUntil - (gnssOffAt + GNSS_OFF_MOVING_MS)) > 0)
+        gnssOffUntil = gnssOffAt + GNSS_OFF_MOVING_MS;
+      if ((int32_t)(now - gnssOffUntil) >= 0) {
+        gnssPhase = GNSS_SEARCH;
+        gnssSearchAt = now;
+        power_vext_set(true);   // core_vext_changed() starts the GNSS
+      }
+      break;
+  }
+}
+
 void core_begin() {
   pinMode(VEXT_EN, OUTPUT);
   if (digitalRead(VEXT_EN) != HIGH) {
@@ -1154,8 +1426,11 @@ void core_begin() {
 
   uint64_t mac = ESP.getEfuseMac();
   snprintf(myId, sizeof(myId), "%02X%02X", (uint8_t)(mac >> 32), (uint8_t)(mac >> 40));
+  snprintf(bleName, sizeof(bleName), "Buddy-%s", myId);   // Bluetooth itself starts with the setup window
 
   loraSpi.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_CS);
+  // 8 args: preamble 8, TCXO 1.8 V, useRegulatorLDO = false -> the SX1262's DC-DC regulator (RX ~4.6 mA
+  // instead of ~8.6 mA with the LDO).
   int state = radio.begin(FREQ_MHZ, BW_KHZ, SF, CR, SYNC_WORD, TX_DBM, 8, 1.8);
   if (state == RADIOLIB_ERR_NONE) state = radio.setDio2AsRfSwitch(true);
   if (state != RADIOLIB_ERR_NONE) {
@@ -1164,10 +1439,7 @@ void core_begin() {
   }
   Serial.printf("# radio %.3f MHz SF%d BW%.0f %d dBm\n", FREQ_MHZ, SF, BW_KHZ, TX_DBM);
 
-  pinMode(GNSS_RST, OUTPUT);
-  digitalWrite(GNSS_RST, HIGH);
-  gnssSerial.setRxBufferSize(1024);
-  gnssSerial.begin(115200, SERIAL_8N1, GNSS_RX, GNSS_TX);
+  gnssRun();
   pinMode(LED_PIN, OUTPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   Wire.begin(ACCEL_SDA, ACCEL_SCL, 400000);
@@ -1202,20 +1474,20 @@ void core_begin() {
   if (radioOk) {
     radioTxQ = xQueueCreate(8, sizeof(RadioTxItem));
     radioRxQ = xQueueCreate(8, sizeof(RadioRxItem));
-    radio.startReceive();
+    radioLock = xSemaphoreCreateMutex();
+    radio.startReceive();   // continuous RX: messages arrive at any time, no duty-cycled listening
     xTaskCreatePinnedToCore(radioTask, "lora_radio", 4096, nullptr, 5, &radioTaskHandle, 0);
     radio.setDio1Action(onDio1);
     if (digitalRead(LORA_DIO1) == HIGH) xTaskNotify(radioTaskHandle, RADIO_NOTIFY_DIO1, eSetBits);
   }
   randomSeed(esp_random());
-  initBle();
   drawScreen();
 }
 
 void serviceOutbox();
 
 void serviceLocation() {
-  int avail = gnssSerial.available();
+  int avail = gnssRunning ? gnssSerial.available() : 0;
   if (avail > 0) {
     uint8_t buf[128];
     while (avail > 0) {
@@ -1225,18 +1497,15 @@ void serviceLocation() {
       avail -= n;
     }
   }
-  // Configure the GNSS chip once it talks, so it has finished starting up. It restarts itself to apply this.
-  static bool gnssConfigured = false;
-  if (!gnssConfigured && gps.charsProcessed() > 0) {
-    gnssSerial.print(GNSS_CONFIG);
-    gnssConfigured = true;
-  }
 
   // USER button: holding it 3 seconds opens the Bluetooth setup window (the app tells users to do this).
-  // Short presses do nothing now: the touch screen has the screens and the send buttons.
+  // Short presses only wake the screen: the touch screen has the screens and the send buttons.
   static bool setupHeld = false;
   bool down = digitalRead(BUTTON_PIN) == LOW;
-  if (down && !buttonDownAt) buttonDownAt = millis() | 1;
+  if (down && !buttonDownAt) {
+    buttonDownAt = millis() | 1;
+    power_note_activity(PowerWake::BUTTON);
+  }
   if (down && !setupHeld && millis() - buttonDownAt >= SETUP_PRESS_MS) {
     setupHeld = true;
     openSetup();
@@ -1249,7 +1518,10 @@ void serviceLocation() {
   bool flashing = (int32_t)(millis() - flashUntil) < 0;
   digitalWrite(LED_PIN, flashing && (millis() / 150) % 2);
   static bool wasFlashing = false;
-  if (wasFlashing != flashing) drawScreen();
+  if (wasFlashing != flashing) {
+    drawScreen();
+    power_hold(POWER_HOLD_FINDME, flashing);   // the screen stays lit while someone is looking for you
+  }
   wasFlashing = flashing;
 
   double lat, lon;
@@ -1259,7 +1531,7 @@ void serviceLocation() {
     char pkt[48];
     int k = snprintf(pkt, sizeof(pkt), "P %s %.6f %.6f", myId, lat, lon);
     if (k > 0) transmit(pkt, (size_t)k);
-    nextPosAt = millis() + POS_EVERY_MS + random(0, 3000);
+    nextPosAt = millis() + posInterval() + random(0, 3000);   // 15 s moving, 40/55 s standing still
   }
 
   if ((int32_t)(millis() - nextReportAt) < 0) return;
@@ -1280,6 +1552,7 @@ void serviceLocation() {
 }
 
 void core_loop() {
+  if (Serial.available()) power_note_activity(PowerWake::SERIAL_IO);   // keeps the CPU out of light sleep
   while (Serial.available()) {
     char c = Serial.read();
     if (c == '\n') {
@@ -1300,9 +1573,12 @@ void core_loop() {
   }
 
   serviceAcks();
+  serviceMotion();
+  serviceGnssPower();
   serviceLocation();
   serviceOutbox();
   serviceSetup();
+  serviceBle();
   const uint32_t saveAge = millis() - savedAt;
   if ((peersDirty || sendersDirty) &&
       ((saveAge >= SAVE_EVERY_MS && !display_touch_busy()) || saveAge >= SAVE_MAX_DEFER_MS))
@@ -1452,7 +1728,8 @@ void core_gps(CoreGps *out) {
   double lat, lon;
   out->fix = ownPos(lat, lon);
   out->sats = gps.satellites.isValid() ? gps.satellites.value() : 0;
-  out->walking = out->fix == 1 && gps.speed.isValid() && gps.speed.kmph() > WALKING_KMH && gps.course.isValid();
+  out->walking = out->fix == 1 && gps.speed.isValid() && gps.speed.age() < 5000 && gps.speed.kmph() > WALKING_KMH &&
+                 gps.course.isValid();
   out->course_deg = out->walking ? gps.course.deg() : 0;
   out->hdop = gps.hdop.isValid() ? gps.hdop.hdop() : 0;
 }
@@ -1546,6 +1823,100 @@ void core_radio_stats(uint32_t *tx_count, uint32_t *tx_fail, uint32_t *tx_timeou
   if (last_toa_ms) *last_toa_ms = radioLastToaMs.load(std::memory_order_relaxed);
   if (max_toa_ms) *max_toa_ms = radioMaxToaMs.load(std::memory_order_relaxed);
   if (tx_q_hwm) *tx_q_hwm = radioTxQHwm.load(std::memory_order_relaxed);
+}
+
+// ============================================================================
+// Power hooks for hal/power.cpp
+// ============================================================================
+
+// The board only uses Bluetooth while the setup window is open, so NimBLE starts long after boot. Arduino frees
+// the controller's memory at boot unless a library claims it; this keeps it, as when NimBLE started in setup().
+extern "C" bool btInUse() { return true; }
+
+void core_power_info(CorePowerInfo *out) {
+  memset(out, 0, sizeof(*out));
+  out->ble_on = bleUp;
+  out->gnss_on = gnssRunning;
+  out->gnss_reset = gnssInReset;
+  out->gnss_phase = gnssPhase;
+  out->accel = accelAddr != 0;
+  out->moving = isMoving();
+  out->still_fix = fixAt && (int32_t)(millis() - fixAt) >= KEEP_FIX_MS && stillFixOk(millis());
+  out->pos_interval_ms = posInterval();
+  out->ttff_last_ms = gnssTtffMs;
+  out->gnss_on_ms = gnssOnTotalMs + (gnssRunning ? millis() - gnssOnAt : 0);
+  out->radio_tx_ms = radioToaTotalMs;
+  out->radio_rx_count = radioRxCount;
+}
+
+// Next core deadline: lowers *ms to the time until t (false when it is due now).
+static bool clipTo(uint32_t *ms, uint32_t t, uint32_t now) {
+  const int32_t left = (int32_t)(t - now);
+  if (left <= 5) return false;
+  if ((uint32_t)left < *ms) *ms = (uint32_t)left;
+  return true;
+}
+
+bool core_light_sleep_begin(uint32_t *max_ms) {
+  const uint32_t now = millis();
+  if (setupOpen || bleUp || Serial.available()) return false;
+  if ((int32_t)(now - flashUntil) < 0) return false;                        // LED is blinking
+  for (auto &a : pendingAcks)
+    if (a.active) return false;                                             // due within 30 ms
+  if (radioOk) {
+    if (!radioLock || radioTxBusy) return false;
+    if (uxQueueMessagesWaiting(radioTxQ) || uxQueueMessagesWaiting(radioRxQ)) return false;
+  }
+  for (auto &p : outbox)
+    if (p.active && !clipTo(max_ms, p.nextAt, now)) return false;          // retry/first send due
+  double la, lo;
+  if (ownPos(la, lo) && !clipTo(max_ms, nextPosAt, now)) return false;    // position due
+  if (gnssPhase == GNSS_OFF && power_gps_policy() == GpsPolicy::DUTY && !clipTo(max_ms, gnssOffUntil, now))
+    return false;                                                           // GNSS search due
+  if ((peersDirty || sendersDirty) && !clipTo(max_ms, savedAt + SAVE_EVERY_MS, now)) return false;
+  if (!radioOk) return true;
+  // Lock last: from here the radio task cannot start an SPI transfer until core_light_sleep_end().
+  if (xSemaphoreTake(radioLock, 0) != pdTRUE) return false;
+  if (radioTxBusy || digitalRead(LORA_DIO1) == HIGH) {   // an IRQ is pending: let the task handle it first
+    xSemaphoreGive(radioLock);
+    return false;
+  }
+  // Level wake on DIO1, with its edge interrupt off meanwhile: a level-type interrupt left enabled would fire
+  // nonstop after the wake (gpio_wakeup_enable() changes the pin's interrupt type).
+  gpio_intr_disable((gpio_num_t)LORA_DIO1);
+  gpio_wakeup_enable((gpio_num_t)LORA_DIO1, GPIO_INTR_HIGH_LEVEL);
+  return true;
+}
+
+void core_light_sleep_end() {
+  if (!radioOk) return;
+  gpio_wakeup_disable((gpio_num_t)LORA_DIO1);
+  gpio_set_intr_type((gpio_num_t)LORA_DIO1, GPIO_INTR_POSEDGE);   // RadioLib's setDio1Action(): RISING
+  gpio_intr_enable((gpio_num_t)LORA_DIO1);
+  xSemaphoreGive(radioLock);
+  // A packet that ended during the sleep raised DIO1 without an edge interrupt: hand it over now.
+  if (digitalRead(LORA_DIO1) == HIGH && radioTaskHandle) xTaskNotify(radioTaskHandle, RADIO_NOTIFY_DIO1, eSetBits);
+}
+
+void core_vext_changed(bool on) {
+  if (!on) {
+    gnssHalt(true);
+    return;
+  }
+  if (power_gps_policy() == GpsPolicy::OFF) gnssHalt(false);   // powered for the built-in screen; GNSS in reset
+  else gnssRun();
+}
+
+void core_prepare_shutdown() {
+  if (setupOpen) closeSetup();
+  deinitBle();
+  if (radioOk && radioLock && xSemaphoreTake(radioLock, pdMS_TO_TICKS(500)) == pdTRUE) {
+    radio.sleep();   // ~1 uA; the lock is never given back, so the radio task stays off the SPI bus
+  }
+  gnssHalt(true);
+  if (accelAddr) accelWrite(0x2D, 0x00);   // ADXL345 standby (0.1 uA)
+  digitalWrite(LED_PIN, LOW);
+  if (peersDirty || sendersDirty) saveState();
 }
 
 #endif  // BOARD_HELTEC_TRACKER

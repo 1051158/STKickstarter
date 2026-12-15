@@ -25,3 +25,7 @@
 
 // ---- board ----
 #define PIN_BUTTON    0    // BOOT: hold 3 s = (pretend) phone pairing, hold 10 s = reset the screen settings
+
+// ---- power (hal/power) ----
+#define POWER_HAS_VBAT      0   // no battery divider on a DevKit
+#define POWER_CAN_GATE_VEXT 0   // no switched rail

@@ -1,7 +1,17 @@
 #include <Arduino.h>
+#include <driver/gpio.h>
 #include "board.h"
 
 void board_init() {
+  // After a battery cut-off deep sleep (hal/power) some pins were held at a
+  // level through the sleep: let go of them before setting them up again.
+  gpio_deep_sleep_hold_dis();
+#if defined(BOARD_HELTEC_TRACKER)
+  for (gpio_num_t p : {(gpio_num_t)PIN_VEXT_CTRL, (gpio_num_t)PIN_TFT_BL, (gpio_num_t)PIN_BUILTIN_TFT_BL,
+                       (gpio_num_t)PIN_LORA_NSS})
+    gpio_hold_dis(p);
+#endif
+
   pinMode(PIN_BUTTON, INPUT_PULLUP);
 
   // Keep both chip-selects high before the SPI bus starts, so neither the
@@ -12,6 +22,10 @@ void board_init() {
   digitalWrite(PIN_TOUCH_CS, HIGH);
 
 #if defined(BOARD_HELTEC_TRACKER)
+#if POWER_HAS_VBAT
+  // Battery divider off until hal/power samples it (pull-down = transistor off).
+  pinMode(PIN_VBAT_CTRL, INPUT_PULLDOWN);
+#endif
   pinMode(PIN_VEXT_CTRL, OUTPUT);
   digitalWrite(PIN_VEXT_CTRL, HIGH);      // GNSS power (V1.0 boards: LOW)
 #if BUILTIN_STATUS

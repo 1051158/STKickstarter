@@ -3,12 +3,14 @@
 #include <LovyanGFX.hpp>
 #include "builtin_status.h"
 #include "display.h"
+#include "power.h"
 #include "core/core.h"
 #include "heading.h"
 
 lgfx::LGFX_Device *display_builtin();   // hal/display.cpp: nullptr when there is none
 
 static LGFX_Sprite *frame;   // drawn off-screen, then sent at once: no flicker
+static bool alloc_failed = false;
 static uint32_t last_sig = 0;
 static uint32_t last_draw_ms = 0;
 static bool has_drawn = false;
@@ -27,28 +29,39 @@ static uint32_t fnv_str(uint32_t h, const char *s) {
   return (h ^ 0xffu) * 16777619u;
 }
 
-void builtin_status_begin() {
-  lgfx::LGFX_Device *d = display_builtin();
-  if (!d) {
-    Serial.println("# status: no built-in screen");
-    return;
-  }
+static bool ensure_frame(lgfx::LGFX_Device *d) {
+  if (frame) return true;
+  if (alloc_failed || !d) return false;
   frame = new LGFX_Sprite(d);
   frame->setColorDepth(16);
   if (!frame->createSprite(d->width(), d->height())) {   // 160 x 80
     delete frame;
     frame = nullptr;
+    alloc_failed = true;
   }
   Serial.printf("# status: %dx%d frame %s, free heap %u\n", (int)d->width(), (int)d->height(),
                 frame ? "ok" : "FAILED (no memory)", (unsigned)ESP.getFreeHeap());
+  return frame != nullptr;
+}
+
+void builtin_status_invalidate() { has_drawn = false; }
+
+void builtin_status_begin() {
   has_drawn = false;
+  lgfx::LGFX_Device *d = display_builtin();
+  if (!d) {
+    Serial.printf("# status: built-in screen %s\n", power_builtin_enabled() ? "none" : "off (power mode)");
+    return;
+  }
+  ensure_frame(d);
 }
 
 void builtin_status_loop() {
+  if (!power_builtin_enabled() || power_is_sleeping()) return;
   lgfx::LGFX_Device *d = display_builtin();
-  if (!d || !frame) return;
+  if (!d || !ensure_frame(d)) return;
   static uint32_t next_at = 0;
-  if ((int32_t)(millis() - next_at) < 0) return;
+  if (has_drawn && (int32_t)(millis() - next_at) < 0) return;
   next_at = millis() + 1000;
 
   CoreGps g;
@@ -61,8 +74,11 @@ void builtin_status_loop() {
   float hd = 0;
   const int hs = heading_state();
   const bool has_hd = (hs == 2 && heading_get(&hd));
+  const int8_t bat_pct = power_vbat_pct();
+  const bool on_usb = power_on_usb();
+  const int bat_bucket = bat_pct >= 0 ? (bat_pct / 5) * 5 : -1;
 
-  // Bucket volatile values (age_s by 10 s / 1 min, heading by 5 deg) so the
+  // Bucket volatile values (age_s by 10 s / 1 min, heading by 5 deg, battery by 5 %) so the
   // 25.6 KB non-DMA shared-SPI push happens ~10x less often, and never while
   // the user is actively touching the screen (forced at most every 10 s).
   const int hd_bucket = has_hd ? (((int)hd + 2) / 5) * 5 % 360 : -1;
@@ -79,6 +95,8 @@ void builtin_status_loop() {
   sig = fnv_str(sig, hex);
   sig = fnv_mix(sig, (uint32_t)hs);
   sig = fnv_mix(sig, (uint32_t)hd_bucket);
+  sig = fnv_mix(sig, (uint32_t)bat_bucket);
+  sig = fnv_mix(sig, (uint32_t)on_usb);
   sig = fnv_mix(sig, (uint32_t)has_peer);
   if (has_peer) {
     sig = fnv_str(sig, p.name[0] ? p.name : p.id);
@@ -104,7 +122,18 @@ void builtin_status_loop() {
   s.setCursor(3, 3);
   s.setTextColor(g.fix ? TFT_GREEN : TFT_YELLOW);
   if (g.fix == 2) s.print("GPS test (SETPOS)");
-  else s.printf("GPS %s  %d sat", g.fix ? "fix" : "zoekt", g.sats);
+  else s.printf("GPS %s %d sat", g.fix ? "fix" : "zoekt", g.sats);
+
+  if (bat_pct >= 0 || on_usb) {
+    char bbuf[10];
+    if (bat_pct >= 0) snprintf(bbuf, sizeof(bbuf), "%d%%%s", (int)bat_pct, on_usb ? "+" : "");
+    else snprintf(bbuf, sizeof(bbuf), "USB");
+    const uint16_t bcol = on_usb ? TFT_CYAN : (bat_pct <= 15 ? TFT_RED : bat_pct <= 35 ? TFT_YELLOW : TFT_GREEN);
+    s.setTextDatum(top_right);
+    s.setTextColor(bcol);
+    s.drawString(bbuf, s.width() - 3, 3);
+    s.setTextDatum(top_left);
+  }
 
   s.setTextColor(TFT_WHITE);
   s.setCursor(3, 15);

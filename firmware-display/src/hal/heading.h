@@ -17,6 +17,7 @@
 #include <stdbool.h>
 
 bool heading_begin();            // after core_begin(); true if a magnetometer answered
-void heading_loop();             // every loop(): read + smooth
+void heading_loop();             // every loop(): read + smooth (standby when inactive/asleep)
+void heading_set_active(bool on);// true while Kompas is visible (or heading is needed); false -> hw standby
 bool heading_get(float *deg);    // true + degrees 0..360 when the heading is reliable
 int  heading_state();            // 0 no magnetometer, 1 not calibrated yet (turn it round), 2 ok

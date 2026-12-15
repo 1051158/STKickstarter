@@ -34,7 +34,7 @@ The LoRa firmware uses GPIO 5/6 for the ADXL345 tilt sensor, so the touch screen
 
 **Bold** marks pins that changed from the screen-only version (CLK 26→41, MOSI 43→42, CS1 4→38, DC 6→40, CS2 5→4).
 
-Other pins in use: ADXL345 SDA 5 / SCL 6, LoRa 8–14, GNSS 33–36, Vext 3, LED 18, USER 0. Pins 26 and 43 are still free.
+Other pins in use: ADXL345 SDA 5 / SCL 6, LoRa 8–14, GNSS 33–36, Vext 3, LED 18, USER 0, VBAT ADC 1 / VBAT Ctrl 2. Pin 43 is still free.
 
 ### ESP32 DevKit (screen only)
 
@@ -116,7 +116,7 @@ src/app/people.*        friends + boards heard, with a colour each
 src/app/chat.*          the last 12 chat messages (RAM)
 src/boards/             pins per board
 src/hal/                display + touch driver (LovyanGFX), LVGL glue, calibration,
-                        heading (magnetometer, placeholder)
+                        power manager (modes, sleep, VBAT), heading (magnetometer)
 src/ui/                 theme (Figma colours), swipe navigation, keyboard, screens/
 assets/, tools/         background + colour wheel exported from Figma -> src/ui/assets/*.c
 ```
@@ -157,3 +157,50 @@ The ZJY180-TV2.0 uses a 4-wire resistive XPT2046 overlay (not capacitive). To ge
 * `LOOP STAT` — per-stage µs breakdown (`core_loop`, `heading_loop`, `lv_timer_handler`, DMA flush, `builtin_status`, `display_loop`) plus non-blocking radio task TX/queue stats.
 * `RECAL` — clear saved calibration and reboot into the 5-point calibration.
 * **`env:heltec_tracker_display_test`** — standalone hardware test (no LVGL/LoRa): 9-point accuracy check (error in px), calibrated drag trail, live PEN/Z readout, and tap-latency box.
+
+## Power management & battery life
+
+The firmware includes a central power manager (`src/hal/power.*`) that cuts idle draw across display, MCU, BLE, GNSS, magnetometer, accelerometer, and LoRa while preserving 100% of active touchscreen responsiveness and instant message delivery.
+
+### Power states & wake sources
+
+* **ACTIVE** — full user brightness (default `200/255`), 10 ms touch polling, DMA double-buffered LVGL rendering.
+* **DIM** — smooth PWM fade to low brightness after idle timeout; any touch immediately snaps back to ACTIVE and registers normally.
+* **SLEEP** — backlight off (`0`), ST7735 panel in hardware `SLPIN` + `DISPOFF`, LVGL rendering paused, magnetometer in hardware standby (~2–3 µA), built-in 0.96" TFT asleep. On battery in `ultra` mode (when GNSS is gated and radio is idle), ESP32-S3 enters hardware **Light Sleep** with GPIO wakeup on `PEN` (GPIO 17), `USER` (GPIO 0), and LoRa `DIO1` (GPIO 14).
+* **Instant wake:** Tapping the dark screen (`PEN` falling edge) wakes the display immediately and **consumes the wake tap** until release so you never accidentally press a button underneath. The screen also wakes automatically on `USER` button press, incoming LoRa chat message, Find-Me alert, or Bluetooth setup.
+
+### Power modes (`PWR MODE`, saved in NVS)
+
+| Mode | CPU MHz (active / touch burst / sleep) | Dim / Sleep | Built-in 0.96" TFT | GNSS | Light Sleep (on battery) |
+|---|---|---|---|---|---|
+| `perf` | 240 / 240 / 240 | 60 s / 300 s | On | Always on | Off |
+| `balanced` *(default)* | 160 / 240 / 80 | 20 s / 40 s | On (sleeps with main) | Always on | Off *(enabled if `PWR GPS duty\|off`)* |
+| `ultra` | 80 / 160 / 80 | 10 s / 20 s | Off (`PWR BUILTIN on` overrides) | Duty-cycled while sleeping | Enabled |
+
+Other automatic savings in all modes:
+* **On-demand BLE:** NimBLE is initialized only when opening Setup (`Buddy-XXXX` pairing) and fully deinitialized (`NimBLEDevice::deinit(true)`) when Setup closes.
+* **Magnetometer:** Active ODR lowered from 200 Hz to 50 Hz (15 Hz on HMC5883L); put into hardware standby whenever the screen sleeps or you are not on the Kompas screen (calibration preserved in RAM/NVS).
+* **Built-in 0.96" TFT:** Skips redraws when disabled or sleeping; automatically re-initializes if `VEXT` was power-gated during GNSS duty cycling.
+* **Battery telemetry (Heltec Wireless Tracker V1.1):** Reads the onboard 390 kΩ / 100 kΩ VBAT divider on **GPIO 1** switched by **GPIO 2** (active HIGH only during measurement, 0 µA idle), smoothed and mapped to a 1S LiPo discharge curve, shown in the top-right corner of the UI and built-in status screen with a low-battery warning below 15%.
+
+### Serial power diagnostics (`PWR ...`, 115200 baud)
+
+* `PWR STAT` — live power state, mode, CPU MHz, VBAT mV & %, USB vs battery, active subsystems (BLE, GNSS, VEXT, built-in TFT), estimated current draw (mA) & remaining hours, and time spent in ACTIVE / DIM / SLEEP / Light Sleep.
+* `PWR MODE <perf|balanced|ultra>` — switch and persist power profile.
+* `PWR SLEEP` / `PWR WAKE` — enter SLEEP immediately (for current measurements) or wake back to ACTIVE.
+* `PWR BUILTIN <on|off|auto>` — force the built-in 0.96" GPS status screen on/off, or follow the active mode (`auto`).
+* `PWR GPS <always|duty|off|auto>` — override GNSS power policy, or follow the active mode (`auto`).
+* `PWR LS <on|off>` — enable or disable ESP32-S3 Light Sleep on battery.
+* `PWR CUTOFF <on|off>` — toggle low-voltage deep-sleep cutoff protection.
+* `PWR CAP <mAh>` — set battery capacity (used by `PWR STAT` remaining-hours estimate).
+* `PWR HELP` — list all `PWR` commands.
+
+### Estimated 1S LiPo battery sizing (24 h target, ~5% active / 95% sleep)
+
+| Configuration | Est. average draw | 24 h energy needed | Recommended 1S LiPo (with ~20% margin) |
+|---|---|---|---|
+| Baseline (before power optimization: 240 MHz, both screens on, BLE idle, GNSS always) | ~120–140 mA | ~2,900–3,400 mAh | 3,500–4,000 mAh |
+| `balanced` (auto-dim/sleep, on-demand BLE, 80 MHz sleep, GNSS always) | ~60 mA | ~1,440 mAh | 1,800–2,000 mAh |
+| `ultra` (auto-sleep, built-in off, GNSS duty-cycled in sleep, ESP32-S3 Light Sleep, SX1262 continuous RX) | ~11–22 mA | ~265–530 mAh | **600–800 mAh** (24 h+) / 1,000 mAh (45 h+) |
+
+*Note: SX1262 stays in continuous RX (~5–6 mA with DC-DC) so incoming messages and Find-Me alerts arrive immediately even in `ultra` mode. Actual runtime depends on GPS sky view, LoRa TX rate, and screen-on time.*
