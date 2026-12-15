@@ -45,8 +45,8 @@ struct ModeCfg {
 };
 
 const ModeCfg MODES[] = {
-    {"perf", 240, 240, 240, 60000, 300000, 80, GpsPolicy::ALWAYS, false, true, 20},
-    {"balanced", 160, 240, 80, 20000, 40000, 40, GpsPolicy::ALWAYS, true, true, 50},
+    {"perf", 240, 240, 240, 60000, 300000, 80, GpsPolicy::ALWAYS, false, false, 20},
+    {"balanced", 160, 240, 80, 20000, 40000, 40, GpsPolicy::ALWAYS, true, false, 50},
     {"ultra", 80, 160, 80, 10000, 20000, 25, GpsPolicy::DUTY, true, false, 100},
 };
 

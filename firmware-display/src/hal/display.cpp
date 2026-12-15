@@ -1168,20 +1168,15 @@ void display_init() {
   pen_isr_begin();
 
 #if defined(BOARD_HELTEC_TRACKER) && BUILTIN_STATUS
-  builtin.attach(tft.bus());   // second screen on the same bus
-  builtin_ok = builtin.init();
+  builtin.attach(tft.bus());   // second screen on the same bus (stays in reset unless explicitly enabled)
+  builtin_ok = false;
+  builtin_asleep = true;
   builtin_init_epoch = power_vext_epoch();
-  if (builtin_ok) {
-    builtin.setRotation(BUILTIN_ROTATION);
-    if (!power_builtin_enabled()) {
-      builtin.setBrightness(0);
-      builtin.startWrite();
-      builtin.writeCommand(0x28);   // DISPOFF
-      builtin.endWrite();
-      builtin.sleep();              // SLPIN
-      builtin_asleep = true;
-    } else {
+  if (power_builtin_enabled()) {
+    builtin_ok = builtin.init();
+    if (builtin_ok) {
       builtin_asleep = false;
+      builtin.setRotation(BUILTIN_ROTATION);
       builtin.setBrightness(180);
       // a white frame on the outermost pixels: shows at once if the offsets are right
       builtin.fillScreen(TFT_BLACK);
@@ -1199,7 +1194,7 @@ void display_init() {
   }
   display_builtin_step("0 schermen ok");
   Serial.printf("# display: built-in status screen %s\n",
-                !builtin_ok ? "FAILED" : builtin_asleep ? "off (power mode)" : "on");
+                !power_builtin_enabled() ? "off (disabled)" : !builtin_ok ? "FAILED" : "on");
 #endif
 
   calibrate(false);   // never waits: without a calibration the first tap starts it

@@ -29,9 +29,13 @@ void board_init() {
   pinMode(PIN_VEXT_CTRL, OUTPUT);
   digitalWrite(PIN_VEXT_CTRL, HIGH);      // GNSS power (V1.0 boards: LOW)
 #if BUILTIN_STATUS
-  // Built-in 0.96" TFT on its own chip-select: deselect it until it is set up.
+  // Built-in 0.96" TFT on its own chip-select: keep it in hardware reset and
+  // dark from boot (external display is primary; display.cpp only releases
+  // reset if explicitly enabled via PWR BUILTIN on).
   pinMode(PIN_BUILTIN_TFT_CS, OUTPUT);
   digitalWrite(PIN_BUILTIN_TFT_CS, HIGH);
+  pinMode(PIN_BUILTIN_TFT_RST, OUTPUT);
+  digitalWrite(PIN_BUILTIN_TFT_RST, LOW);
   pinMode(PIN_BUILTIN_TFT_BL, OUTPUT);
   digitalWrite(PIN_BUILTIN_TFT_BL, LOW);
 #else
