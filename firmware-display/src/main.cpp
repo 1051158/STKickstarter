@@ -196,7 +196,7 @@ void loop() {
   }
 
   uint32_t dt_lv = 0;
-  uint32_t idle_ms = 100;
+  uint32_t idle_ms = 0;
   if (!(power_is_sleeping() && display_is_asleep())) {
     const uint32_t t_lv0 = micros();
     idle_ms = lv_timer_handler();
@@ -226,6 +226,6 @@ void loop() {
   if (dt_dp > loop_stat.disp_max) loop_stat.disp_max = dt_dp;
 
   prev_was_sleeping = power_is_sleeping();
-  power_idle(prev_was_sleeping ? 100 : idle_ms);
+  power_idle(prev_was_sleeping ? 0 : idle_ms);
 }
 #endif  // DISPLAY_TEST

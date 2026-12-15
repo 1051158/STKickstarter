@@ -28,7 +28,7 @@
 // display.cpp provides these (display-eng). Weak fallbacks: never light-sleep without them;
 // display_is_asleep() defaults true for builds without display.cpp (heltec_tracker_builtin).
 __attribute__((weak)) bool display_prepare_light_sleep() { return false; }
-__attribute__((weak)) void display_resume_from_light_sleep() {}
+__attribute__((weak)) bool display_resume_from_light_sleep() { return false; }
 __attribute__((weak)) bool display_is_asleep() { return true; }
 
 namespace {
@@ -97,7 +97,9 @@ uint16_t g_vbat_mv = 0;
 #if POWER_HAS_VBAT
 float g_vbat_ema = 0;
 uint32_t g_vbat_at = 0;
+uint8_t g_vbat_bad_streak = 0;
 #endif
+uint8_t g_vbat_good_streak = 0;
 uint8_t g_vbat_phase = 0;   // 0 idle, 1 divider on (settling)
 uint32_t g_low_since = 0;
 bool g_low_warned = false;
@@ -159,12 +161,30 @@ void vbat_divider(bool on) {
 
 uint16_t vbat_read_now() {
   uint32_t sum = 0;
-  for (int i = 0; i < 8; i++) sum += analogReadMilliVolts(PIN_VBAT_ADC);   // eFuse-calibrated
+  uint32_t lo = UINT32_MAX, hi = 0;
+  for (int i = 0; i < 8; i++) {
+    const uint32_t mv = analogReadMilliVolts(PIN_VBAT_ADC);   // eFuse-calibrated
+    sum += mv;
+    if (mv < lo) lo = mv;
+    if (mv > hi) hi = mv;
+  }
+  // >80 mV raw (~400 mV VBAT) spread across 8 back-to-back reads indicates an open/pulsing charger pin (no LiPo).
+  if (hi - lo > 80) return 0;
   return (uint16_t)(sum / 8 * VBAT_DIVIDER);
 }
 
 void vbat_take(uint16_t mv) {
-  if (mv < 2500 || mv > 4500) return;   // no battery / divider not switched in
+  if (mv < 2500 || mv > 4500) {   // no battery, floating pin, or divider not switched in
+    g_vbat_good_streak = 0;
+    if (g_vbat_bad_streak < 255) g_vbat_bad_streak++;
+    if (g_vbat_bad_streak >= 3) {
+      g_vbat_mv = 0;
+      g_vbat_ema = 0;
+    }
+    return;
+  }
+  g_vbat_bad_streak = 0;
+  if (g_vbat_good_streak < 255) g_vbat_good_streak++;
   g_vbat_ema = g_vbat_ema <= 0 ? mv : g_vbat_ema * 0.8f + mv * 0.2f;
   g_vbat_mv = (uint16_t)(g_vbat_ema + 0.5f);
 }
@@ -305,7 +325,8 @@ void service_battery(uint32_t now) {
     g_low_warned = true;
     Serial.printf("# pwr: battery low %u mV %d%%\n", g_vbat_mv, power_vbat_pct());
   }
-  if (!g_cutoff || g_vbat_mv >= VBAT_CUTOFF_MV) {
+  // Require >= 3 consecutive steady valid samples before arming the 3.30 V deep-sleep cutoff.
+  if (!g_cutoff || g_vbat_mv >= VBAT_CUTOFF_MV || g_vbat_good_streak < 3) {
     g_low_since = 0;
     return;
   }
@@ -344,17 +365,29 @@ bool light_sleep(uint32_t ms) {
   esp_light_sleep_start();
   const int64_t dt = esp_timer_get_time() - t0;
   const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+  const bool btn_low = digitalRead(PIN_BUTTON) == LOW;
+#if defined(PIN_LORA_DIO1)
+  const bool dio1_hi = digitalRead(PIN_LORA_DIO1) == HIGH;
+#else
+  const bool dio1_hi = false;
+#endif
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
   gpio_wakeup_disable((gpio_num_t)PIN_BUTTON);
-  display_resume_from_light_sleep();
+  // Restore radio + display interrupts FIRST, before any wake activity touches VEXT, SPI3, or CPU clock.
   core_light_sleep_end();
+  const bool pen_low = display_resume_from_light_sleep();
   g_ls_count++;
   g_ls_total_us += dt;
   g_ls_us_window += dt;
   if (cause == ESP_SLEEP_WAKEUP_GPIO) g_ls_wake_gpio++;
   else g_ls_wake_timer++;
-  if (digitalRead(PIN_BUTTON) == LOW) power_note_activity(PowerWake::BUTTON);
+  if (btn_low) {
+    power_note_activity(PowerWake::BUTTON);
+  } else if (pen_low || (cause == ESP_SLEEP_WAKEUP_GPIO && !dio1_hi)) {
+    // Either PEN is still low, or a brief tap/button click woke via GPIO and released before resume ran.
+    power_note_activity(PowerWake::TOUCH);
+  }
   return true;
 }
 
@@ -479,9 +512,9 @@ void power_idle(uint32_t max_ms) {
     delay(max_ms > 2 ? 2 : (max_ms == 0 ? 1 : max_ms));   // as before: the touch UI stays snappy
   } else {
     const uint32_t now = millis();
-    uint32_t wait = max_ms ? max_ms : 1;
+    uint32_t wait = max_ms ? max_ms : cfg().idle_cap_ms;
     if (can_light_sleep(now)) {
-      const uint32_t ls = max_ms > LS_MAX_MS || max_ms == 0 ? LS_MAX_MS : max_ms;
+      const uint32_t ls = (max_ms == 0 || max_ms > LS_MAX_MS) ? LS_MAX_MS : max_ms;
       g_idle_slept = light_sleep(ls);
     }
     if (!g_idle_slept) {
@@ -584,6 +617,7 @@ bool power_vext_set(bool on) {
     return true;
   }
   vext_write(true);
+  delay(10);   // let VEXT LDO and decoupling caps ramp before driving CS/SPI/GNSS pins high
   unpark_spi();
   digitalWrite(PIN_BUILTIN_TFT_CS, HIGH);   // deselected; RST stays low until display.cpp re-inits the panel
   g_vext = true;

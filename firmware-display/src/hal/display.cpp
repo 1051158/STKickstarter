@@ -497,6 +497,7 @@ static void builtin_sync_power() {
   if (builtin_asleep) {
     display_flush_sync();
     builtin.panel()->setSleep(false);   // SLPOUT (keep backlight off for 120 ms)
+    delay(5);                           // ST7735S §10.1.11: >=5 ms before next SPI command
     builtin_bl_at_ms = (millis() + 120) | 1;
     builtin_asleep = false;
     builtin_status_invalidate();
@@ -1298,8 +1299,8 @@ bool display_prepare_light_sleep() {
   return true;
 }
 
-void display_resume_from_light_sleep() {
-  if (!touch_started) return;
+bool display_resume_from_light_sleep() {
+  if (!touch_started) return false;
 #if TOUCH_HAS_PEN
   if (light_sleep_armed) {
     gpio_wakeup_disable((gpio_num_t)PIN_TOUCH_IRQ);
@@ -1313,9 +1314,10 @@ void display_resume_from_light_sleep() {
     wake_swallow_high = 0;
     pen_episode = false;
     episode_pressed = false;
-    power_note_activity(PowerWake::TOUCH);
+    return true;
   }
 #endif
+  return false;
 }
 
 static void display_sync_power() {
@@ -1347,8 +1349,9 @@ static void display_sync_power() {
     panel_asleep = false;
     last_poll_ms = 0;   // exclude sleep duration from TOUCH STAT max_gap_ms
     tft.panel()->setSleep(false);   // SLPOUT (keep backlight 0 during 120 ms charge-pump settle)
+    delay(5);                       // ST7735S §10.1.11: >=5 ms before next SPI command/RAMWR
     current_brightness = 0;
-    wake_bl_at_ms = (now + 120) | 1;
+    wake_bl_at_ms = (millis() + 120) | 1;
     lv_obj_invalidate(lv_screen_active());
     lv_obj_invalidate(lv_layer_top());
   }

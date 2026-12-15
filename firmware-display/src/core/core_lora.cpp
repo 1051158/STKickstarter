@@ -264,8 +264,8 @@ static QueueHandle_t radioRxQ = nullptr;
 // sleep: the other core is stalled at an arbitrary point by esp_light_sleep_start(), never mid-SPI this way.
 static SemaphoreHandle_t radioLock = nullptr;
 static volatile bool radioTxBusy = false;   // a transmission is on air (radio task's txActive)
-static volatile uint32_t radioToaTotalMs = 0;
-static volatile uint32_t radioRxCount = 0;
+static std::atomic<uint32_t> radioToaTotalMs{0};
+static std::atomic<uint32_t> radioRxCount{0};
 static std::atomic<uint32_t> radioTxCount{0};
 static std::atomic<uint32_t> radioTxFail{0};
 static std::atomic<uint32_t> radioTxTimeout{0};
@@ -309,7 +309,7 @@ static void radioTask(void *) {
           uint32_t toa = millis() - txStartMs;
           radioLastToaMs.store(toa, std::memory_order_relaxed);
           if (toa > radioMaxToaMs.load(std::memory_order_relaxed)) radioMaxToaMs.store(toa, std::memory_order_relaxed);
-          radioToaTotalMs += toa;
+          radioToaTotalMs.fetch_add(toa, std::memory_order_relaxed);
           radioTxCount.fetch_add(1, std::memory_order_relaxed);
           done = true;
         }
@@ -334,7 +334,7 @@ static void radioTask(void *) {
         rx.rssi = radio.getRSSI();
         rx.snr = radio.getSNR();
         radio.startReceive();
-        radioRxCount++;
+        radioRxCount.fetch_add(1, std::memory_order_relaxed);
         if (radioRxQ) xQueueSend(radioRxQ, &rx, 0);
         power_wake();   // loop() may be idling in SLEEP: handle the frame now
       }
@@ -938,11 +938,19 @@ static uint32_t bleDeinitAt = 0;   // closeSetup(): stop the stack once the clie
 void initBle() {
   if (bleUp) return;
   const uint32_t t0 = millis();
-  NimBLEDevice::init(bleName);
+  if (!NimBLEDevice::init(bleName)) {
+    Serial.println("ERR ble init");
+    return;
+  }
   NimBLEDevice::setMTU(256);  // fit friends & presets in a single ATT write instead of 20-byte chunks
   NimBLEDevice::setSecurityAuth(true, false, true);  // bonding, no MITM protection (Just Works), Secure Connections
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
   bleServer = NimBLEDevice::createServer();
+  if (!bleServer) {
+    Serial.println("ERR ble server");
+    NimBLEDevice::deinit(true);
+    return;
+  }
   bleServer->setCallbacks(&setupCallbacks, false);
   bleServer->advertiseOnDisconnect(false);  // serviceSetup() decides
   NimBLEService *svc = bleServer->createService(SETUP_SVC);
@@ -990,6 +998,7 @@ void serviceBle() {
 void openSetup() {
   bleDeinitAt = 0;
   initBle();
+  if (!bleUp) return;
   if (!setupOpen) {
     setupCode = esp_random() % 1000000;
     taskENTER_CRITICAL(&bleMux);
@@ -1057,7 +1066,7 @@ void serviceSetup() {
   }
   if ((ev & EV_CLOSE) && !(ev & EV_WRONG)) setupDone = true;  // the app wrote and disconnected
   if ((ev & EV_CLOSE) || (int32_t)(millis() - setupUntil) >= 0) closeSetup();
-  else if (!bleServer->getConnectedCount() && !NimBLEDevice::getAdvertising()->isAdvertising())
+  else if (bleUp && bleServer && !bleServer->getConnectedCount() && !NimBLEDevice::getAdvertising()->isAdvertising())
     NimBLEDevice::startAdvertising();
 }
 
@@ -1845,8 +1854,8 @@ void core_power_info(CorePowerInfo *out) {
   out->pos_interval_ms = posInterval();
   out->ttff_last_ms = gnssTtffMs;
   out->gnss_on_ms = gnssOnTotalMs + (gnssRunning ? millis() - gnssOnAt : 0);
-  out->radio_tx_ms = radioToaTotalMs;
-  out->radio_rx_count = radioRxCount;
+  out->radio_tx_ms = radioToaTotalMs.load(std::memory_order_relaxed);
+  out->radio_rx_count = radioRxCount.load(std::memory_order_relaxed);
 }
 
 // Next core deadline: lowers *ms to the time until t (false when it is due now).
