@@ -82,7 +82,64 @@ Beide prototypes waren hardwarematig en softwarematig identiek opgebouwd:
 
 ---
 
-## 4. Bevindingen & Opgeloste Hardware-/Firmware-issues tijdens de Test
+## 4. Videobewijs, Key Frames & Audio-transcripties
+
+Tijdens de buitentest bij het **Maritiem Museum Rotterdam** zijn twee 4K-video's opgenomen (`IMG_3712.MOV` en `IMG_3713.MOV`). Omdat de ruwe `.MOV`-bestanden (136,5 MB en 197 MB) te groot zijn voor Git, zijn de **volledige audiotracks (`.m4a`)**, **metadata**, **geselecteerde key frames (`.jpg`)** en **woord-voor-woord transcripties** direct aan dit bewijsdossier toegevoegd en gesynchroniseerd met de seriële log.
+
+### 4.1 Video-metadata
+
+| Bronbestand | Opnametijd (CET) | Duur | Resolutie | GPS-tag (iPhone) | Geëxtraheerde audio |
+|---|---|---:|---|---|---|
+| `IMG_3712.MOV` (136,5 MB) | `12:25:40` – `12:26:23` | `43,5 s` | `2160×3840` (4K) | `51.9171° N, 4.4841° E` | [`media/IMG_3712_audio.m4a`](media/IMG_3712_audio.m4a) |
+| `IMG_3713.MOV` (197,0 MB) | `12:29:34` – `12:30:35` | `61,0 s` | `2160×3840` (4K) | `51.9170° N, 4.4840° E` | [`media/IMG_3713_audio.m4a`](media/IMG_3713_audio.m4a) |
+
+---
+
+### 4.2 Video 1 (`IMG_3712.MOV`) — Live GPS & Kompas Looptest (`12:25:40` – `12:26:23`)
+
+**Audio-transcriptie ([`IMG_3712_audio.m4a`](media/IMG_3712_audio.m4a)):**
+> * **`00:01`** — *"Oké, we zien een tweede stipje rechts van mij. En daar is het tweede apparaat."*
+> * **`00:11`** — *"Dus dat is een test die slaagt. En als jij gewoon eens even, weet ik veel, richting die boom gaat bewegen..."*
+> * **`00:22`** — *(Elisa op afstand)* *"Hé! Bij mij ga je verder weg."*
+> * **`00:37`** — *"Oh, waar is Elisa heen?"* — *"Ze is achter de auto, daar."* — *"Oh, helemaal daar."*
+
+**Key frames (gesynchroniseerd met `fieldtest-elisa-2026-12-16.log`):**
+
+| Tijd (video / klok) | Key frame | Wat er te zien is & koppeling met seriële log |
+|---|---|---|
+| `00:01` (`12:25:41`) | ![Kompas met tweede stip](media/IMG_3712_t01s.jpg) | Kompas-scherm met eigen paarse stip, peer-stip rechts, groene batterij-badge (`100%+`), LoRa-antenne en GY-271 magnetometer. Log: `PEER 0E58 ... 39m 262° -53 dBm`. |
+| `00:06` (`12:25:46`) | ![Tweede prototype op powerbank](media/IMG_3712_t06s.jpg) | Elisa buiten aan het water met het tweede rode prototype gevoed door een groene powerbank. |
+| `00:31` (`12:26:11`) | ![Stip beweegt verder op kompas](media/IMG_3712_t31s.jpg) | Terwijl Elisa wegloopt schuift de peer-stip zichtbaar verder naar buiten op de kompasring. Log (`12:26:09`): `PEER 0E58 ... 48m 256° -86 dBm`. |
+| `00:41` (`12:26:21`) | ![Locatie Maritiem Museum](media/IMG_3712_t41s.jpg) | Buitenshot richting Maritiem Museum Rotterdam waar Elisa achter de auto/bus staat (~48 m afstand met obstakels ertussen). |
+
+---
+
+### 4.3 Video 2 (`IMG_3713.MOV`) — Touchscreen UI, Live LoRa-berichten & Toetsenbord (`12:29:34` – `12:30:35`)
+
+**Audio-transcriptie ([`IMG_3713_audio.m4a`](media/IMG_3713_audio.m4a)):**
+> * **`00:00`** — *"Oké, we gaan nu naar de contactenlijst. Ik tik op A7, ik tik op het pijltje eronder, en nu heeft-ie jou geselecteerd op de map."*
+> * **`00:08`** — *"En zo zet ik hem ook weer uit. En nu ga ik een berichtje naar jou proberen te sturen."*
+> * **`00:13`** — *"Kan dat? Maar we zitten toch in demogroep?"* — *"Ja, we zitten in de demogroep."* — *"Ik heb er eentje gestuurd."*
+> * **`00:19`** — *"Oh ja, 'Kom naar het podium'! Stuur nog een keer, stuur nog een keer."*
+> * **`00:24`** — *"Ja, 'Kom naar het'... of nee, 'Hoi van de app', toch?"* — *"Ja."* — *"Oké, top."*
+> * **`00:30`** — *"Ik kan ook eigen bericht intypen."* — *"Nou, jij typt nu."*
+> * **`00:35`** — *"Ze zijn niet aan elkaar verbonden trouwens met USB, voordat mensen denken dat we cheaten."*
+> * **`00:42`** — *"Top."*
+> * **`00:51`** — *"Je hebt denk ik wel echt zo'n pen nodig om te tikken..."* — *"Stylus."* — *"Ja, Nintendo-pen."* — *"Kijk, top."*
+
+**Key frames (gesynchroniseerd met `fieldtest-elisa-2026-12-16.log`):**
+
+| Tijd (video / klok) | Key frame | Wat er te zien is & koppeling met seriële log |
+|---|---|---|
+| `00:07` (`12:29:41`) | ![Contacten en 6m op kompas](media/IMG_3713_t07s.jpg) | Geselecteerde vriend op Kompas: onderaan haarscherp **`A7  A740   6m`** met GY-271 module naast het scherm. |
+| `00:19` (`12:29:53`) | ![Inkomend bericht Kom naar het podium](media/IMG_3713_t19s.jpg) | Live inkomend LoRa-presetbericht bovenaan het scherm: **`A740: Kom naar het podium`**. Log (`12:29:51.208`): `DELIVERED 100000 -23 dBm` (**410 ms**). |
+| `00:25` (`12:29:59`) | ![Inkomend bericht Hoi van de app](media/IMG_3713_t25s.jpg) | Tweede live LoRa-presetbericht op het scherm: **`A740: Hoi van de app`**. Log (`12:29:58.548`): `DELIVERED 100001 -22 dBm` (**410 ms**). |
+| `00:31` (`12:30:05`) | ![On-screen QWERTY toetsenbord](media/IMG_3713_t31s.jpg) | Gebruiker typt eigen bericht (`Ff...` → `Ffftiup`) op het 1.8" resistieve QWERTY-toetsenbord. Log (`12:30:12.001`): `DELIVERED 100002 -23 dBm` (**410 ms**). |
+| `00:37` (`12:30:11`) | ![Draadloos bewijs](media/IMG_3713_t37s.jpg) | Overzichtsshot dat aantoont dat de twee apparaten niet via USB met elkaar gekoppeld zijn (communicatie loopt volledig draadloos via LoRa). |
+
+---
+
+## 5. Bevindingen & Opgeloste Hardware-/Firmware-issues tijdens de Test
 
 1. **`PEN` (GPIO 17) bleef hoog bij aanraking:**  
    Uit `TOUCH STAT` om `12:25:03` (`28.306 polls, reads 0, PEN now 1`) bleek dat het `PEN`-signaal van de ZJY180-modules bij aanraking niet omlaag trok, waardoor IRQ-gestuurde touch alle aanrakingen negeerde.  
@@ -95,9 +152,12 @@ Beide prototypes waren hardwarematig en softwarematig identiek opgebouwd:
 4. **Powerbank auto-shutoff aandachtspunt:**  
    In `ultra`-modus daalt de slaapstroom tot ~11–22 mA, waardoor standaard powerbanks automatisch kunnen afschakelen. Voor powerbank-tests is daarom `PWR MODE perf` of `balanced` gebruikt; voor de uiteindelijke 1S LiPo-batterij levert `ultra` de maximale gebruiksduur.
 
+5. **Gebruikerservaring (UX) op 1.8" resistief toetsenbord (uit audio `IMG_3713`):**  
+   Tijdens het intypen van eigen berichten merkten testers direct op dat een **stylus / pennetje** veel fijner tikt op het kleine 128×160 resistieve scherm dan een zachte vingertop (*"Je hebt denk ik wel echt zo'n pen nodig om te tikken — stylus / Nintendo-pen"*). Goede onderbouwing om voor een eindproduct óf een capacitief scherm / iets groter paneel te kiezen, óf primair op preset-berichten te leunen.
+
 ---
 
-## 5. Energie-optimalisatie & 24-uurs Batterijdimensionering
+## 6. Energie-optimalisatie & 24-uurs Batterijdimensionering
 
 Naast de veldtest zijn alle subsystemen geoptimaliseerd op branch `perf/power-optimization` (alle 4 PlatformIO-targets gecompileerd met 0 fouten):
 
@@ -116,7 +176,7 @@ Naast de veldtest zijn alle subsystemen geoptimaliseerd op branch `perf/power-op
 
 ---
 
-## 6. Commit-historie (`perf/power-optimization`)
+## 7. Commit-historie (`perf/power-optimization`)
 
 ```text
 b35e350 fix(touch): re-enable TOUCH_NO_IRQ after live hardware showed PEN staying HIGH
