@@ -23,6 +23,7 @@
 #include <math.h>
 #include "heading.h"
 #include "display.h"
+#include "power.h"
 
 __attribute__((weak)) bool loop_serial_cmd(const char *) { return false; }
 
@@ -42,6 +43,8 @@ static float heading = 0;
 static bool have_heading = false;
 static uint32_t saved_at = 0;
 static bool dirty = false;
+static bool mag_wanted = true;      // UI notifies whether Kompas is visible
+static bool mag_sleeping = false;   // sensor currently in hardware standby/suspend
 
 static bool write_reg(uint8_t reg, uint8_t val) {
   Wire.beginTransmission(addr);
@@ -92,6 +95,30 @@ static void save() {
   dirty = false;
 }
 
+static void mag_apply_power(bool sleep) {
+  if (chip == NONE) return;
+  switch (chip) {
+    case QMC5883L:
+      // Active: OSR=128 (0x80), +-2G (0x00), 50 Hz (0x04), Continuous (0x01) = 0x85 (~0.25 mA vs ~2.5 mA at 200 Hz)
+      // Standby: 0x00 (~3 uA)
+      if (!sleep) write_reg(0x0B, 0x01);
+      write_reg(0x09, sleep ? 0x00 : 0x85);
+      break;
+    case QMC5883P:
+      // Active: OSR2=8 (0xC0), OSR1=8 (0x00), 50 Hz (0x04), Normal (0x01) = 0xC5
+      // Suspend: 0x00 (~2 uA)
+      write_reg(0x0A, sleep ? 0x00 : 0xC5);
+      break;
+    case HMC5883L:
+      // Active: Continuous (0x00, 15 Hz configured in reg 0x00=0x70); Idle: 0x02 (~2 uA)
+      write_reg(0x02, sleep ? 0x02 : 0x00);
+      break;
+    default:
+      break;
+  }
+  mag_sleeping = sleep;
+}
+
 bool heading_begin() {
   uint8_t b[3];
   // QMC5883L: chip ID register 0x0D reads 0xFF
@@ -99,14 +126,14 @@ bool heading_begin() {
     chip = QMC5883L;
     addr = 0x0D;
     write_reg(0x0B, 0x01);   // SET/RESET period
-    write_reg(0x09, 0x0D);   // continuous, 200 Hz, +-2 G, oversampling 512
+    write_reg(0x09, 0x85);   // continuous, 50 Hz, +-2 G, oversampling 128
     span_needed = 1000;      // 12000 per gauss; NL horizontal field ~0.19 G
   } else if (read_regs(0x2C, 0x00, b, 1) && b[0] == 0x80) {   // QMC5883P: chip ID 0x80
     chip = QMC5883P;
     addr = 0x2C;
     write_reg(0x29, 0x06);   // axis signs
     write_reg(0x0B, 0x08);   // set/reset on, +-8 G
-    write_reg(0x0A, 0xCD);   // continuous, 200 Hz
+    write_reg(0x0A, 0xC5);   // normal, 50 Hz
     span_needed = 500;
   } else if (read_regs(0x1E, 0x0A, b, 3) && b[0] == 'H' && b[1] == '4' && b[2] == '3') {   // HMC5883L
     chip = HMC5883L;
@@ -120,6 +147,7 @@ bool heading_begin() {
     Serial.println("# heading: no magnetometer found (fine: the Kompas works without)");
     return false;
   }
+  mag_sleeping = false;
   load();
   Serial.printf("# heading: %s at 0x%02X, %s\n", chip_name(), addr,
                 hi[0] - lo[0] >= span_needed ? "calibrated" : "turn the board round once to calibrate");
@@ -154,9 +182,25 @@ static bool read_raw() {
 
 static bool calibrated() { return hi[0] - lo[0] >= span_needed && hi[1] - lo[1] >= span_needed; }
 
+void heading_set_active(bool on) { mag_wanted = on; }
+
 void heading_loop() {
   if (chip == NONE) return;
   static uint32_t next_at = 0;
+
+  // Keep sensor active when Kompas is visible (or built-in status screen shows heading)
+  // and the device is awake; otherwise put the chip into ~2-3 uA hardware standby.
+  const bool want_on = !power_is_sleeping() && (mag_wanted || power_builtin_enabled());
+  if (!want_on) {
+    if (!mag_sleeping) mag_apply_power(true);
+    return;
+  }
+  if (mag_sleeping) {
+    mag_apply_power(false);
+    next_at = millis() + 25;   // allow one 50 Hz conversion to settle after wakeup
+    return;
+  }
+
   if ((int32_t)(millis() - next_at) < 0) return;
   next_at = millis() + 50;   // 20 times a second
   if (!read_raw()) return;
@@ -201,10 +245,10 @@ bool heading_get(float *deg) {
 int heading_state() { return chip == NONE ? 0 : have_heading ? 2 : 1; }
 
 /* "MAG ..." commands; the LoRa core passes on what it doesn't know, and
- * anything not starting with MAG is forwarded to touch/loop diagnostics. */
+ * anything not starting with MAG is forwarded to power/touch/loop diagnostics. */
 bool core_serial_extra(const char *line) {
   if (strncmp(line, "MAG", 3) != 0) {
-    return display_serial_cmd(line) || loop_serial_cmd(line);
+    return power_serial_cmd(line) || display_serial_cmd(line) || loop_serial_cmd(line);
   }
   const char *arg = line + 3;
   while (*arg == ' ') arg++;
@@ -232,8 +276,9 @@ bool core_serial_extra(const char *line) {
     save();
     Serial.println("MAG calibration forgotten: turn the board slowly round once");
   } else {
-    Serial.printf("MAG %s raw %d %d %d span %d %d (need %ld) %s", chip_name(), raw[0], raw[1], raw[2],
-                  hi[0] - lo[0], hi[1] - lo[1], (long)span_needed, calibrated() ? "calibrated" : "NOT calibrated");
+    Serial.printf("MAG %s raw %d %d %d span %d %d (need %ld) %s%s", chip_name(), raw[0], raw[1], raw[2],
+                  hi[0] - lo[0], hi[1] - lo[1], (long)span_needed, calibrated() ? "calibrated" : "NOT calibrated",
+                  mag_sleeping ? " [standby]" : "");
     if (have_heading) Serial.printf(" heading %.0f", heading);
     Serial.println();
   }

@@ -7,6 +7,7 @@
 #include <Preferences.h>
 #include <math.h>
 #include "core.h"
+#include "hal/power.h"
 
 static uint32_t rev = 1;
 static char my_id[5], ble_name[12], my_name[CORE_NAME_LEN + 1];
@@ -53,6 +54,7 @@ void core_begin() {
 }
 
 void core_loop() {
+  if (Serial.available()) power_note_activity(PowerWake::SERIAL_IO);
   while (Serial.available()) {
     char c = Serial.read();
     if (c == '\n') {
@@ -71,6 +73,7 @@ void core_loop() {
   }
   if (setup_open && (int32_t)(millis() - setup_until) >= 0) {
     setup_open = false;
+    power_hold(POWER_HOLD_SETUP, false);
     bump();
   }
   if (millis() - tick > 2000) {  // fake friends move a bit
@@ -201,6 +204,7 @@ bool core_send(const char *text) {
   recv_count++;
   incoming = true;
   flash_until = millis() + 3000;
+  power_note_activity(PowerWake::MESSAGE);
   bump();
   return true;
 }
@@ -228,10 +232,13 @@ void core_setup_start() {
   if (!setup_open) setup_code = esp_random() % 1000000;
   setup_open = true;
   setup_until = millis() + 120000;
+  power_hold(POWER_HOLD_SETUP, true);
+  power_note_activity(PowerWake::SETUP);
   bump();
 }
 void core_setup_stop() {
   setup_open = false;
+  power_hold(POWER_HOLD_SETUP, false);
   bump();
 }
 bool core_take_setup_done() {
@@ -251,4 +258,19 @@ void core_radio_stats(uint32_t *tx_count, uint32_t *tx_fail, uint32_t *tx_timeou
   if (max_toa_ms) *max_toa_ms = 0;
   if (tx_q_hwm) *tx_q_hwm = 0;
 }
+
+// No radio, GNSS or switched rail here: nothing holds off a light sleep.
+void core_power_info(CorePowerInfo *out) {
+  memset(out, 0, sizeof(*out));
+  out->pos_interval_ms = 0;
+}
+bool core_light_sleep_begin(uint32_t *max_ms) {
+  if (setup_open || Serial.available()) return false;
+  if (send_state == SendState::Sending) return false;
+  if (max_ms && *max_ms > 2000) *max_ms = 2000;   // the fake friends move every 2 s
+  return true;
+}
+void core_light_sleep_end() {}
+void core_vext_changed(bool) {}
+void core_prepare_shutdown() {}
 #endif

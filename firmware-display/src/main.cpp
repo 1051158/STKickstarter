@@ -23,6 +23,7 @@
 #include "boards/board.h"
 #include "hal/display.h"
 #include "hal/heading.h"
+#include "hal/power.h"
 #include "core/core.h"
 #include "app/settings.h"
 #include "ui/ui.h"
@@ -92,6 +93,7 @@ static void check_button() {
     setup_sent = false;
     return;
   }
+  power_note_activity(PowerWake::BUTTON);
   if (!down_since) down_since = millis() | 1;
 #ifndef BOARD_HELTEC_TRACKER
   if (!setup_sent && millis() - down_since > SETUP_HOLD_MS) {
@@ -126,8 +128,10 @@ void setup() {
 #endif
   delay(20);
   board_init();
+  power_begin();
 
 #ifdef BUILTIN_SCREEN
+  power_hold(POWER_HOLD_NOSCREEN, true);
   core_begin();
   builtin_screen_begin();
   return;
@@ -150,14 +154,20 @@ void setup() {
 }
 
 void loop() {
+  static bool prev_was_sleeping = false;
   const uint32_t t0 = micros();
-  if (loop_stat.last_iter_us) {
+  if (loop_stat.last_iter_us && !power_idle_last_slept() && !prev_was_sleeping) {
     const uint32_t gap = t0 - loop_stat.last_iter_us;
     if (gap > loop_stat.gap_max) loop_stat.gap_max = gap;
   }
   loop_stat.last_iter_us = t0;
 
+#ifndef BUILTIN_SCREEN
+  display_poll_wake();   // PEN wake -> power_note_activity() before power_loop() / SPI
+#endif
   check_button();
+  power_loop();
+
   const uint32_t t_core0 = micros();
   core_loop();
   const uint32_t dt_core = micros() - t_core0;
@@ -166,24 +176,42 @@ void loop() {
   loop_stat.core_sum += dt_core;
   if (dt_core > loop_stat.core_max) loop_stat.core_max = dt_core;
   builtin_screen_loop();
-  delay(2);
+  prev_was_sleeping = power_is_sleeping();
+  power_idle(2);
   return;
 #endif
   const uint32_t t_head0 = micros();
   heading_loop();
   const uint32_t dt_head = micros() - t_head0;
 
-  const uint32_t t_lv0 = micros();
-  const uint32_t idle_ms = lv_timer_handler();
-  const uint32_t dt_lv = micros() - t_lv0;
+  // If power just woke while the panel is still in SLPIN, wake the panel before
+  // LVGL renders so the fresh frame draws during the ST7735 SLPOUT settle window.
+  uint32_t dt_dp = 0;
+  bool dp_ran = false;
+  if (!power_is_sleeping() && display_is_asleep()) {
+    const uint32_t t_dp0 = micros();
+    display_loop();
+    dt_dp = micros() - t_dp0;
+    dp_ran = true;
+  }
+
+  uint32_t dt_lv = 0;
+  uint32_t idle_ms = 0;
+  if (!(power_is_sleeping() && display_is_asleep())) {
+    const uint32_t t_lv0 = micros();
+    idle_ms = lv_timer_handler();
+    dt_lv = micros() - t_lv0;
+  }
 
   const uint32_t t_st0 = micros();
   builtin_status_loop();
   const uint32_t dt_st = micros() - t_st0;
 
-  const uint32_t t_dp0 = micros();
-  display_loop();
-  const uint32_t dt_dp = micros() - t_dp0;
+  if (!dp_ran) {
+    const uint32_t t_dp0 = micros();
+    display_loop();
+    dt_dp = micros() - t_dp0;
+  }
 
   loop_stat.iters++;
   loop_stat.core_sum += dt_core;
@@ -197,6 +225,7 @@ void loop() {
   loop_stat.disp_sum += dt_dp;
   if (dt_dp > loop_stat.disp_max) loop_stat.disp_max = dt_dp;
 
-  delay(idle_ms > 2 ? 2 : (idle_ms == 0 ? 1 : idle_ms));
+  prev_was_sleeping = power_is_sleeping();
+  power_idle(prev_was_sleeping ? 0 : idle_ms);
 }
 #endif  // DISPLAY_TEST

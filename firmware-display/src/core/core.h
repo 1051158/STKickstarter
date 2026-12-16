@@ -103,3 +103,35 @@ bool     core_take_setup_done();              // true once after the app wrote i
 /* ---- radio task telemetry (for LOOP STAT; zeros on core_stub) ---- */
 void     core_radio_stats(uint32_t *tx_count, uint32_t *tx_fail, uint32_t *tx_timeout,
                           uint32_t *last_toa_ms, uint32_t *max_toa_ms, uint8_t *tx_q_hwm);
+
+/* ---- power (hal/power.cpp calls these; zeros/no-ops on core_stub) ---- */
+struct CorePowerInfo {
+  bool     ble_on;            // NimBLE stack initialised (only while setup is open)
+  bool     gnss_on;           // GNSS running (VEXT on, out of reset)
+  bool     gnss_reset;        // VEXT on but GNSS held in reset (PWR GPS off, screen awake)
+  uint8_t  gnss_phase;        // duty cycle: 0 continuous, 1 searching, 2 off
+  bool     accel;             // ADXL345 answered
+  bool     moving;            // motion (ADXL345 or GPS speed) in the last minute
+  bool     still_fix;         // own position kept from a fix while standing still
+  uint32_t pos_interval_ms;   // current position broadcast interval
+  uint32_t ttff_last_ms;      // last time-to-good-fix after the GNSS came on (0: none yet)
+  uint32_t gnss_on_ms;        // total time the GNSS was powered since boot
+  uint32_t radio_tx_ms;       // total LoRa time on air since boot
+  uint32_t radio_rx_count;    // frames received since boot
+};
+void core_power_info(CorePowerInfo *out);
+
+/* Light sleep handshake. begin: true when the radio task is idle, no TX is
+ * queued or in flight, nothing is due sooner than *max_ms (it is lowered to
+ * the next core deadline), the radio lock is taken and LoRa DIO1 is armed as
+ * a HIGH-level wake source (its edge interrupt disabled meanwhile). end:
+ * restores the DIO1 interrupt, releases the lock and kicks the radio task if
+ * a packet arrived. Call end exactly once after every successful begin. */
+bool core_light_sleep_begin(uint32_t *max_ms);
+void core_light_sleep_end();
+
+/* hal/power switched VEXT (GNSS + built-in TFT rail): restart/stop the GNSS UART. */
+void core_vext_changed(bool on);
+
+/* Battery cut-off: radio to sleep, GNSS off, ADXL345 standby. No return to normal. */
+void core_prepare_shutdown();

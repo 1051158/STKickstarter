@@ -8,6 +8,8 @@
 #include <LovyanGFX.hpp>
 #include <src/indev/lv_indev_private.h>   // long_press_repeat_time has no setter in LVGL 9.2
 #include "display.h"
+#include "power.h"
+#include "builtin_status.h"
 #include "boards/board.h"
 
 /* ---- panel settings: change these if the picture looks wrong ---- */
@@ -113,6 +115,7 @@ static volatile bool pen_reading = false;
 static volatile uint32_t pen_read_end_us = 0;
 static volatile bool pen_episode = false;       // a touch started (PEN fell) and hasn't been handled yet
 static volatile uint32_t pen_fall_us = 0, pen_rise_us = 0;
+static volatile bool pen_wake_irq = false;      // falling edge seen: wake power_idle / screen
 static bool pen_isr_on = false;
 
 [[maybe_unused]] static void IRAM_ATTR pen_isr(void *) {
@@ -125,6 +128,10 @@ static bool pen_isr_on = false;
       pen_episode = true;
     }
     pen_rise_us = 0;
+    pen_wake_irq = true;
+#ifndef DISPLAY_TEST
+    power_wake_from_isr();
+#endif
   } else if (pen_episode) {                     // rose: let go (maybe)
     pen_rise_us = now;
   }
@@ -384,6 +391,16 @@ static uint16_t z_on = TOUCH_Z_ON, z_hold = TOUCH_Z_HOLD;
 static bool touch_log = TOUCH_LOG;
 static bool touch_started = false;   // display_init / display_test_begin ran (not in env heltec_tracker_builtin)
 
+/* Display power state (ACTIVE / DIM / SLEEP + smooth dimming + wake tap consumption) */
+static uint8_t user_brightness = 200;
+static uint8_t current_brightness = 200;
+static bool panel_asleep = false;
+static uint32_t wake_bl_at_ms = 0;            // ST7735 120 ms SLPOUT settle before DISPON + backlight
+static uint32_t dim_step_ms = 0;
+static bool wake_swallow_tap = false;         // consume the tap that woke a sleeping screen
+static uint8_t wake_swallow_high = 0;
+static bool light_sleep_armed = false;
+
 #if defined(BOARD_HELTEC_TRACKER) && BUILTIN_STATUS
 /* The Tracker's built-in 0.96" 80x160 ST7735S, on the same SPI bus as the
  * touch screen with its own chip-select. Same panel as the M5StickC:
@@ -434,14 +451,72 @@ public:
 };
 static LGFX_Builtin builtin;
 static bool builtin_ok = false;
+static bool builtin_asleep = false;
+static uint32_t builtin_init_epoch = 0;
+static uint32_t builtin_bl_at_ms = 0;
 
-lgfx::LGFX_Device *display_builtin() { return builtin_ok ? &builtin : nullptr; }
+lgfx::LGFX_Device *display_builtin() {
+  return (builtin_ok && !builtin_asleep && power_builtin_enabled()) ? &builtin : nullptr;
+}
+
+static void builtin_sync_power() {
+  if (!touch_started) return;
+  if (!power_builtin_enabled()) {
+    builtin_bl_at_ms = 0;
+    if (builtin_ok && !builtin_asleep) {
+      if (power_vext_on()) {
+        display_flush_sync();
+        builtin.setBrightness(0);
+        builtin.startWrite();
+        builtin.writeCommand(0x28);   // DISPOFF
+        builtin.endWrite();
+        builtin.sleep();              // SLPIN
+      } else {
+        builtin.setBrightness(0);
+      }
+      builtin_asleep = true;
+    }
+    return;
+  }
+  if (!power_vext_on()) return;
+  const uint32_t ep = power_vext_epoch();
+  if (!builtin_ok || builtin_init_epoch != ep) {
+    display_flush_sync();
+    builtin_ok = builtin.init();
+    if (builtin_ok) {
+      builtin.setRotation(BUILTIN_ROTATION);
+      builtin.setBrightness(180);
+      builtin.fillScreen(TFT_BLACK);
+      builtin_init_epoch = ep;
+      builtin_asleep = false;
+      builtin_bl_at_ms = 0;
+      builtin_status_invalidate();
+    }
+    return;
+  }
+  if (builtin_asleep) {
+    display_flush_sync();
+    builtin.panel()->setSleep(false);   // SLPOUT (keep backlight off for 120 ms)
+    delay(5);                           // ST7735S §10.1.11: >=5 ms before next SPI command
+    builtin_bl_at_ms = (millis() + 120) | 1;
+    builtin_asleep = false;
+    builtin_status_invalidate();
+  }
+  if (builtin_bl_at_ms && (int32_t)(millis() - builtin_bl_at_ms) >= 0) {
+    builtin_bl_at_ms = 0;
+    display_flush_sync();
+    builtin.startWrite();
+    builtin.writeCommand(0x29);   // DISPON
+    builtin.endWrite();
+    builtin.setBrightness(180);
+  }
+}
 
 /* Start-up steps on the built-in screen, so a board that hangs or restarts
  * shows where (Serial over USB is lost when the board restarts). */
 static int step_y = 14;
 void display_builtin_step(const char *text) {
-  if (builtin_ok) {   // screen first: it works even when Serial doesn't
+  if (builtin_ok && !builtin_asleep && power_builtin_enabled()) {   // screen first: it works even when Serial doesn't
     display_flush_sync();   // the touch screen must let go of the bus first
     builtin.setTextColor(TFT_WHITE, TFT_BLACK);
     builtin.drawString(text, 4, step_y);
@@ -453,6 +528,7 @@ void display_builtin_step(const char *text) {
 #else
 void display_builtin_step(const char *text) { Serial.printf("# boot: %s\n", text); }
 lgfx::LGFX_Device *display_builtin() { return nullptr; }
+static void builtin_sync_power() {}
 #endif
 
 /* ======================================================================
@@ -482,6 +558,10 @@ void display_flush_sync() {
 }
 
 static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map) {
+  if (panel_asleep || power_is_sleeping()) {
+    lv_display_flush_ready(disp);
+    return;
+  }
   const uint32_t t0 = (uint32_t)esp_timer_get_time();
   const uint32_t w = lv_area_get_width(area);
   const uint32_t h = lv_area_get_height(area);
@@ -555,7 +635,7 @@ static int32_t median3(const int32_t *v) {
 }
 
 bool display_touch_busy() {
-  if (!touch_last_ms) return false;
+  if (panel_asleep || !touch_last_ms) return false;
   return tstate >= T_PRESSED || millis() - touch_last_ms < TOUCH_BUSY_MS;
 }
 
@@ -653,6 +733,11 @@ static void touch_episode_check(int pen) {
 }
 
 static void touch_cb(lv_indev_t *, lv_indev_data_t *data) {
+  if (panel_asleep || power_is_sleeping()) {
+    data->state = LV_INDEV_STATE_RELEASED;
+    return;
+  }
+
   const uint32_t now = millis();
   if (last_poll_ms) {
     const uint32_t gap = now - last_poll_ms;
@@ -661,15 +746,51 @@ static void touch_cb(lv_indev_t *, lv_indev_data_t *data) {
   last_poll_ms = now;
   st.polls++;
 
+  if (wake_swallow_tap) {
+    // Consume the tap that woke a sleeping screen until the finger lifts, so
+    // waking a dark screen never accidentally clicks a UI button underneath.
+    const int pen = pen_level();
+    pen_episode = false;
+    episode_pressed = false;
+#if TOUCH_HAS_PEN
+    if (pen == 1) {
+      if (++wake_swallow_high >= TOUCH_RELEASE_PEN_POLLS) {
+        wake_swallow_tap = false;
+        wake_swallow_high = 0;
+      }
+    } else {
+      wake_swallow_high = 0;
+      power_note_activity(PowerWake::TOUCH);
+    }
+#else
+    XPT.z_threshold = z_hold;
+    uint16_t rx = 0, ry = 0;
+    if (!tft.getTouchRaw(&rx, &ry)) {
+      if (++wake_swallow_high >= TOUCH_RELEASE_MISSES) {
+        wake_swallow_tap = false;
+        wake_swallow_high = 0;
+      }
+    } else {
+      wake_swallow_high = 0;
+      power_note_activity(PowerWake::TOUCH);
+    }
+#endif
+    data->state = LV_INDEV_STATE_RELEASED;
+    return;
+  }
+
   if (cal_needed) {
     // Uncalibrated touches would land in the wrong place: ignore them, and
     // start the calibration on the first firm tap (3 good readings in a row).
     static int hits = 0;
     XPT.z_threshold = z_on;
     uint16_t rx = 0, ry = 0;
-    hits = tft.getTouchRaw(&rx, &ry) ? hits + 1 : 0;
+    const bool hit = tft.getTouchRaw(&rx, &ry) > 0;
+    if (hit) power_note_activity(PowerWake::TOUCH);
+    hits = hit ? hits + 1 : 0;
     if (hits >= 3 && !cal_requested) {
       cal_requested = true;
+      power_hold(POWER_HOLD_TOUCH_DIAG, true);
       Serial.println("# touch: tap seen - starting calibration");
     }
     data->state = LV_INDEV_STATE_RELEASED;
@@ -685,6 +806,7 @@ static void touch_cb(lv_indev_t *, lv_indev_data_t *data) {
   const bool good = tft.getTouch(&x, &y) > 0;
   const TouchRead &r = XPT.last;
   if (good) {
+    power_note_activity(PowerWake::TOUCH);
     x = LV_CLAMP(0, x, DISPLAY_W - 1);
     y = LV_CLAMP(0, y, DISPLAY_H - 1);
     last_good_ms = now;
@@ -1037,31 +1159,42 @@ void display_init() {
   tft.init();   // also starts the touch chip (pull-up on PEN)
   touch_started = true;
   tft.setRotation(0);  // portrait 128x160
-  tft.setBrightness(200);
+  user_brightness = 200;
+  current_brightness = 200;
+  panel_asleep = false;
+  wake_bl_at_ms = 0;
+  tft.setBrightness(user_brightness);
   tft.fillScreen(TFT_BLACK);
   pen_isr_begin();
 
 #if defined(BOARD_HELTEC_TRACKER) && BUILTIN_STATUS
-  builtin.attach(tft.bus());   // second screen on the same bus
-  builtin_ok = builtin.init();
-  if (builtin_ok) {
-    builtin.setRotation(BUILTIN_ROTATION);
-    builtin.setBrightness(180);
-    // a white frame on the outermost pixels: shows at once if the offsets are right
-    builtin.fillScreen(TFT_BLACK);
-    builtin.drawRect(0, 0, builtin.width(), builtin.height(), TFT_WHITE);
-    builtin.setTextColor(TFT_WHITE);
-    // why did the board (re)start? "panic"/"watchdog" = it crashed before
-    static const char *const REASONS[] = {"?", "aan", "extern", "software", "PANIC", "INT WATCHDOG",
-                                          "TASK WATCHDOG", "WATCHDOG", "deepsleep", "brownout", "sdio",
-                                          "usb", "jtag", "efuse", "glitch", "lockup"};
-    const int r = (int)esp_reset_reason();
-    char buf[40];
-    snprintf(buf, sizeof(buf), "start: %s (%d)", r >= 0 && r <= 15 ? REASONS[r] : "?", r);
-    builtin.drawString(buf, 4, 4);
+  builtin.attach(tft.bus());   // second screen on the same bus (stays in reset unless explicitly enabled)
+  builtin_ok = false;
+  builtin_asleep = true;
+  builtin_init_epoch = power_vext_epoch();
+  if (power_builtin_enabled()) {
+    builtin_ok = builtin.init();
+    if (builtin_ok) {
+      builtin_asleep = false;
+      builtin.setRotation(BUILTIN_ROTATION);
+      builtin.setBrightness(180);
+      // a white frame on the outermost pixels: shows at once if the offsets are right
+      builtin.fillScreen(TFT_BLACK);
+      builtin.drawRect(0, 0, builtin.width(), builtin.height(), TFT_WHITE);
+      builtin.setTextColor(TFT_WHITE);
+      // why did the board (re)start? "panic"/"watchdog" = it crashed before
+      static const char *const REASONS[] = {"?", "aan", "extern", "software", "PANIC", "INT WATCHDOG",
+                                            "TASK WATCHDOG", "WATCHDOG", "deepsleep", "brownout", "sdio",
+                                            "usb", "jtag", "efuse", "glitch", "lockup"};
+      const int r = (int)esp_reset_reason();
+      char buf[40];
+      snprintf(buf, sizeof(buf), "start: %s (%d)", r >= 0 && r <= 15 ? REASONS[r] : "?", r);
+      builtin.drawString(buf, 4, 4);
+    }
   }
   display_builtin_step("0 schermen ok");
-  Serial.printf("# display: built-in status screen %s\n", builtin_ok ? "on" : "FAILED");
+  Serial.printf("# display: built-in status screen %s\n",
+                !power_builtin_enabled() ? "off (disabled)" : !builtin_ok ? "FAILED" : "on");
 #endif
 
   calibrate(false);   // never waits: without a calibration the first tap starts it
@@ -1095,9 +1228,164 @@ void display_init() {
   }
 }
 
-void display_set_brightness(uint8_t level) { tft.setBrightness(level); }
+void display_set_brightness(uint8_t level) {
+  user_brightness = level;
+  if (!panel_asleep && !wake_bl_at_ms && power_state() == PowerState::ACTIVE) {
+    current_brightness = level;
+    tft.setBrightness(level);
+  }
+}
+
+bool display_is_asleep() { return panel_asleep; }
+
+void display_poll_wake() {
+  if (!touch_started) return;
+#if TOUCH_HAS_PEN
+  if (pen_wake_irq || (panel_asleep && pen_level() == 0)) {
+    pen_wake_irq = false;
+    if (panel_asleep) {
+      wake_swallow_tap = true;
+      wake_swallow_high = 0;
+      pen_episode = false;
+      episode_pressed = false;
+    }
+    power_note_activity(PowerWake::TOUCH);   // restores VEXT + SPI3 before any SPI access
+  }
+#else
+  if (panel_asleep && power_vext_on()) {
+    static uint32_t next_poll = 0;
+    const uint32_t now = millis();
+    if ((int32_t)(now - next_poll) >= 0) {
+      next_poll = now + 100;
+      XPT.z_threshold = z_on;
+      uint16_t rx = 0, ry = 0;
+      if (tft.getTouchRaw(&rx, &ry)) {
+        wake_swallow_tap = true;
+        wake_swallow_high = 0;
+        power_note_activity(PowerWake::TOUCH);
+      }
+    }
+  }
+#endif
+}
+
+bool display_prepare_light_sleep() {
+  if (!touch_started) return true;   // env without touch screen (heltec_tracker_builtin)
+  if (!panel_asleep || cal_requested) return false;
+#if defined(BOARD_HELTEC_TRACKER) && BUILTIN_STATUS
+  if (builtin_ok && !builtin_asleep) return false;
+#endif
+  if (tft.getStartCount() || tft.dmaBusy()) display_flush_sync();
+  lgfx::gpio_hi(PIN_TFT_CS);
+  lgfx::gpio_hi(PIN_TOUCH_CS);
+  if (current_brightness != 0) return false;
+#if TOUCH_HAS_PEN
+  if (pen_reading || pen_wake_irq || pen_level() == 0) return false;
+  // Disable edge ISR BEFORE enabling LOW_LEVEL wakeup to avoid a level-IRQ storm on wake.
+  gpio_intr_disable((gpio_num_t)PIN_TOUCH_IRQ);
+  gpio_pullup_en((gpio_num_t)PIN_TOUCH_IRQ);
+  if (gpio_wakeup_enable((gpio_num_t)PIN_TOUCH_IRQ, GPIO_INTR_LOW_LEVEL) != ESP_OK) {
+    gpio_set_intr_type((gpio_num_t)PIN_TOUCH_IRQ, GPIO_INTR_ANYEDGE);
+    if (pen_isr_on) gpio_intr_enable((gpio_num_t)PIN_TOUCH_IRQ);
+    return false;
+  }
+  light_sleep_armed = true;
+#endif
+  return true;
+}
+
+bool display_resume_from_light_sleep() {
+  if (!touch_started) return false;
+#if TOUCH_HAS_PEN
+  if (light_sleep_armed) {
+    gpio_wakeup_disable((gpio_num_t)PIN_TOUCH_IRQ);
+    gpio_set_intr_type((gpio_num_t)PIN_TOUCH_IRQ, GPIO_INTR_ANYEDGE);
+    if (pen_isr_on) gpio_intr_enable((gpio_num_t)PIN_TOUCH_IRQ);
+    light_sleep_armed = false;
+  }
+  if (pen_level() == 0) {
+    pen_wake_irq = false;
+    wake_swallow_tap = true;
+    wake_swallow_high = 0;
+    pen_episode = false;
+    episode_pressed = false;
+    return true;
+  }
+#endif
+  return false;
+}
+
+static void display_sync_power() {
+  if (!touch_started) return;
+  const uint32_t now = millis();
+  if (power_is_sleeping()) {
+    if (!panel_asleep) {
+      display_flush_sync();
+      current_brightness = 0;
+      wake_bl_at_ms = 0;
+      tft.setBrightness(0);
+      tft.startWrite();
+      tft.writeCommand(0x28);   // DISPOFF
+      tft.endWrite();
+      tft.sleep();              // SLPIN + BL 0
+      display_flush_sync();     // ensure CS high and bus released
+      panel_asleep = true;
+      tstate = T_IDLE;
+      cand_n = 0;
+      pen_high_polls = 0;
+      miss_polls = 0;
+    }
+    builtin_sync_power();
+    return;
+  }
+
+  // Awake (ACTIVE or DIM): VEXT and SPI3 pins are guaranteed active here.
+  if (panel_asleep) {
+    panel_asleep = false;
+    last_poll_ms = 0;   // exclude sleep duration from TOUCH STAT max_gap_ms
+    tft.panel()->setSleep(false);   // SLPOUT (keep backlight 0 during 120 ms charge-pump settle)
+    delay(5);                       // ST7735S §10.1.11: >=5 ms before next SPI command/RAMWR
+    current_brightness = 0;
+    wake_bl_at_ms = (millis() + 120) | 1;
+    lv_obj_invalidate(lv_screen_active());
+    lv_obj_invalidate(lv_layer_top());
+  }
+
+  const uint8_t target = (power_state() == PowerState::DIM)
+                             ? LV_MIN(user_brightness, power_dim_brightness())
+                             : user_brightness;
+
+  if (wake_bl_at_ms) {
+    if ((int32_t)(now - wake_bl_at_ms) >= 0) {
+      wake_bl_at_ms = 0;
+      display_flush_sync();
+      tft.startWrite();
+      tft.writeCommand(0x29);   // DISPON
+      tft.endWrite();
+      current_brightness = target;
+      tft.setBrightness(current_brightness);
+    }
+  } else if (target > current_brightness) {
+    // Brighten immediately on activity so waking from DIM feels instant
+    current_brightness = target;
+    tft.setBrightness(current_brightness);
+  } else if (target < current_brightness) {
+    // Smooth fade down when entering DIM (~350 ms)
+    if ((int32_t)(now - dim_step_ms) >= 0) {
+      dim_step_ms = now + 15;
+      current_brightness = (current_brightness - target > 8) ? (uint8_t)(current_brightness - 8) : target;
+      tft.setBrightness(current_brightness);
+    }
+  }
+
+  builtin_sync_power();
+}
 
 void display_loop() {
+  display_sync_power();
+  power_hold(POWER_HOLD_TOUCH_DIAG, raw_until != 0 || jit.until != 0 || cal_requested);
+  if (panel_asleep) return;   // never touch SPI while sleeping (VEXT/SPI3 may be parked)
+
   // the last strip has gone out: let go of the bus and deselect the TFT
   if (tft.getStartCount() && !tft.dmaBusy()) tft.endWrite();
   if (!cal_requested) return;
@@ -1117,6 +1405,7 @@ void display_loop() {
   calibrate(true);
   cal_needed = false;
   cal_requested = false;
+  power_hold(POWER_HOLD_TOUCH_DIAG, raw_until != 0 || jit.until != 0);
   tstate = T_IDLE;
   pen_episode = false;
   lv_obj_invalidate(lv_screen_active());   // draw the app again over the calibration screen
@@ -1210,13 +1499,24 @@ bool display_serial_cmd(const char *line) {
   } else if (!strcmp(arg, "RAW")) {
     raw_until = millis() + 5000;
     raw_next = 0;
+#ifndef DISPLAY_TEST
+    power_hold(POWER_HOLD_TOUCH_DIAG, true);
+    power_note_activity(PowerWake::UI);
+#endif
     Serial.println("# touch raw: 5 s, press lightly and firmly in a few places");
   } else if (!strcmp(arg, "JITTER")) {
     memset(&jit, 0, sizeof(jit));
     jit.min_x = jit.min_y = 4095;
     jit.until = millis() + 3000;
+#ifndef DISPLAY_TEST
+    power_hold(POWER_HOLD_TOUCH_DIAG, true);
+    power_note_activity(PowerWake::UI);
+#endif
     Serial.println("# touch jitter: hold the stylus still on the screen for 3 s");
   } else if (!strcmp(arg, "SPI")) {
+#ifndef DISPLAY_TEST
+    power_note_activity(PowerWake::UI);
+#endif
     spi_test();
   } else if (sscanf(arg, "Z %u %u", &a, &b) == 2) {
     if (a < 20 || a > 4000 || b < 10 || b > a) {
@@ -1228,6 +1528,10 @@ bool display_serial_cmd(const char *line) {
     }
   } else if (!strcmp(arg, "CAL")) {
     cal_requested = true;
+#ifndef DISPLAY_TEST
+    power_hold(POWER_HOLD_TOUCH_DIAG, true);
+    power_note_activity(PowerWake::UI);
+#endif
     Serial.println("# touch: calibration starts once nothing touches the screen");
   } else {
     Serial.println("# touch commands: TOUCH STAT | TOUCH LOG on|off | TOUCH RAW | TOUCH JITTER | TOUCH SPI | "

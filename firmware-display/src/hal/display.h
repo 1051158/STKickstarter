@@ -17,9 +17,24 @@ void display_set_brightness(uint8_t level);
 /* Forget the stored touch calibration (asked again on next boot). */
 void display_forget_calibration();
 
-/* Every loop(): runs the touch calibration once it was asked for, and lets go
- * of the SPI bus once the last screen transfer has finished. */
+/* Every loop(): syncs display/built-in power state (dim/sleep/wake), runs
+ * pending touch calibration, and releases the SPI bus once DMA finishes. */
 void display_loop();
+
+/* Call at the top of loop() before power_loop(): handles PEN wake interrupts
+ * and ensures power_note_activity() runs before any SPI access. */
+void display_poll_wake();
+
+/* true while the 1.8" panel is in hardware sleep (SLPIN + backlight off). */
+bool display_is_asleep();
+
+/* Light-sleep handoff (called only in PowerState::SLEEP by hal/power.cpp).
+ * prepare() flushes DMA, verifies CS high & BL off, disables PEN edge ISR and
+ * arms PEN low-level wakeup; returns false if a touch/transfer is active.
+ * resume() disarms wakeup and restores PEN edge ISR; returns true (and arms
+ * wake-tap swallow) if PEN is currently LOW. Does not call power_note_activity(). */
+bool display_prepare_light_sleep();
+bool display_resume_from_light_sleep();
 
 /* A start-up step on Serial and on the built-in screen (Tracker). */
 void display_builtin_step(const char *text);
