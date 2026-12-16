@@ -173,7 +173,7 @@ The firmware includes a central power manager (`src/hal/power.*`) that cuts idle
 
 | Mode | CPU MHz (active / touch burst / sleep) | Dim / Sleep | Built-in 0.96" TFT | GNSS | Light Sleep (on battery) |
 |---|---|---|---|---|---|
-| `perf` | 240 / 240 / 240 | 60 s / 300 s | Off *(held in reset; `PWR BUILTIN on` overrides)* | Always on | Off |
+| `perf` | 240 / 240 / 240 | Never *(always on)* | Off *(held in reset; `PWR BUILTIN on` overrides)* | Always on | Off |
 | `balanced` *(default)* | 160 / 240 / 80 | 20 s / 40 s | Off *(held in reset; `PWR BUILTIN on` overrides)* | Always on | Off *(enabled if `PWR GPS duty\|off`)* |
 | `ultra` | 80 / 160 / 80 | 10 s / 20 s | Off *(held in reset; `PWR BUILTIN on` overrides)* | Duty-cycled while sleeping | Enabled |
 

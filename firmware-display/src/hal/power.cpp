@@ -48,7 +48,7 @@ struct ModeCfg {
 };
 
 const ModeCfg MODES[] = {
-    {"perf", 240, 240, 240, 60000, 300000, 80, GpsPolicy::ALWAYS, false, false, 20},
+    {"perf", 240, 240, 240, 0, 0, 80, GpsPolicy::ALWAYS, false, false, 20},
     {"balanced", 160, 240, 80, 20000, 40000, 40, GpsPolicy::ALWAYS, true, false, 50},
     {"ultra", 80, 160, 80, 10000, 20000, 25, GpsPolicy::DUTY, true, false, 100},
 };
@@ -508,7 +508,9 @@ void power_loop() {
   if (g_holds) g_last_activity = now;
   const uint32_t idle = now - g_last_activity;
   const ModeCfg &m = cfg();
-  PowerState want = idle >= m.sleep_ms ? PowerState::SLEEP : idle >= m.dim_ms ? PowerState::DIM : PowerState::ACTIVE;
+  PowerState want = PowerState::ACTIVE;
+  if (m.sleep_ms && idle >= m.sleep_ms) want = PowerState::SLEEP;
+  else if (m.dim_ms && idle >= m.dim_ms) want = PowerState::DIM;
   enter_state(want, now);
   apply_cpu();
   service_vbat(now);
