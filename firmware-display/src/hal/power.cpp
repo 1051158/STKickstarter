@@ -24,6 +24,9 @@
 #if POWER_CAN_GATE_VEXT
 #include <soc/gpio_struct.h>
 #endif
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+#include <soc/usb_serial_jtag_struct.h>
+#endif
 
 // display.cpp provides these (display-eng). Weak fallbacks: never light-sleep without them;
 // display_is_asleep() defaults true for builds without display.cpp (heltec_tracker_builtin).
@@ -90,6 +93,7 @@ uint32_t g_vext_off_ms = 0, g_vext_off_at = 0;
 bool g_usb = true;
 #if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
 uint32_t g_usb_seen = 0;
+uint16_t g_usb_last_sof = 0xFFFF;
 #endif
 
 // battery
@@ -133,8 +137,12 @@ void set_cpu(uint16_t mhz) {
 // ---- USB ----
 void update_usb(uint32_t now) {
 #if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
-  // SOF-based: a charger without data lines counts as battery (fine: sleeping is then allowed).
-  if (HWCDC::isPlugged()) g_usb_seen = now | 1;
+  // Read the ESP32-S3 USB-Serial/JTAG hardware SOF frame counter directly (increments every 1 ms
+  // while a USB host is connected; HWCDC::isPlugged() stays false unless ESP-IDF's USJ driver is installed).
+  // A dumb charge-only cable sends no SOF frames and counts as battery (fine: light sleep is then allowed).
+  const uint16_t sof = USB_SERIAL_JTAG.fram_num.sof_frame_index;
+  if (g_usb_last_sof != 0xFFFF && sof != g_usb_last_sof) g_usb_seen = now | 1;
+  g_usb_last_sof = sof;
   g_usb = g_usb_seen && now - g_usb_seen < USB_SETTLE_MS;
 #else
   (void)now;
@@ -466,7 +474,7 @@ void power_begin() {
   g_last_activity = now;
   g_state_since = now;
   g_est_at = now;
-  update_usb(now);
+  update_usb(now);   // prime SOF counter before the 10 ms VBAT settle delay
 #if POWER_HAS_VBAT
   analogSetPinAttenuation(PIN_VBAT_ADC, ADC_2_5db);   // 0..~1.25 V: VBAT 4.2 V / 5.12 = 0.82 V
   vbat_divider(true);
@@ -474,7 +482,10 @@ void power_begin() {
   vbat_take(vbat_read_now());
   vbat_divider(false);
   g_vbat_at = now;
+#else
+  delay(3);
 #endif
+  update_usb(millis());   // detect USB host immediately from SOF advance during the settle delay
 #if defined(PIN_VEXT_CTRL)
   g_vext = digitalRead(PIN_VEXT_CTRL) == HIGH;
 #endif
