@@ -141,9 +141,9 @@ void update_usb(uint32_t now) {
   // while a USB host is connected; HWCDC::isPlugged() stays false unless ESP-IDF's USJ driver is installed).
   // A dumb charge-only cable sends no SOF frames and counts as battery (fine: light sleep is then allowed).
   const uint16_t sof = USB_SERIAL_JTAG.fram_num.sof_frame_index;
-  if (g_usb_last_sof != 0xFFFF && sof != g_usb_last_sof) g_usb_seen = now | 1;
+  if (g_usb_last_sof != 0xFFFF && sof != g_usb_last_sof) g_usb_seen = now ? now : 1;
   g_usb_last_sof = sof;
-  g_usb = g_usb_seen && now - g_usb_seen < USB_SETTLE_MS;
+  g_usb = g_usb_seen && (int32_t)(now - g_usb_seen) < (int32_t)USB_SETTLE_MS;
 #else
   (void)now;
   g_usb = true;   // UART bridge (DevKit): can't tell, and light sleep would break the UART: assume powered
@@ -338,8 +338,8 @@ void service_battery(uint32_t now) {
     g_low_since = 0;
     return;
   }
-  if (!g_low_since) g_low_since = now | 1;
-  if (now - g_low_since >= VBAT_CUTOFF_MS && !g_shutdown_at) {
+  if (!g_low_since) g_low_since = now ? now : 1;
+  if ((int32_t)(now - g_low_since) >= (int32_t)VBAT_CUTOFF_MS && !g_shutdown_at) {
     g_shutdown_at = now + 400;   // let display.cpp put the panel to sleep first
     enter_state(PowerState::SLEEP, now);
   }
