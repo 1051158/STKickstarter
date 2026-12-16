@@ -34,6 +34,8 @@ static lv_obj_t *canvas, *pill_box;
 static char pill_sig[48];
 static uint32_t canvas_sig = 0;
 static bool canvas_drawn = false;
+static float shown_rot = 0.0f;
+static bool have_shown_rot = false;
 
 // ESP32-S3 has hardware single-precision FPU (float), not double: float logf + precomputed 1/ln(4) is ~10x faster.
 static constexpr float INV_LN4 = 0.72134752f;
@@ -49,10 +51,28 @@ static float distance_radius(double m) {
   return r > 57.0f ? 57.0f : r;
 }
 
-static float rotation() {
+static float raw_rotation() {
   float h;
   if (heading_get(&h)) return h;   // magnetometer
   return gps.walking ? (float)gps.course_deg : 0.0f;
+}
+
+// Quantise compass rotation to 3 deg with +-2 deg hysteresis so magnetometer jitter
+// doesn't force full-screen LVGL redraws 4 times a second.
+static float rotation() {
+  const float r = raw_rotation();
+  if (!have_shown_rot) {
+    shown_rot = roundf(r / 3.0f) * 3.0f;
+    have_shown_rot = true;
+    return shown_rot;
+  }
+  float diff = r - shown_rot;
+  while (diff > 180.0f) diff -= 360.0f;
+  while (diff < -180.0f) diff += 360.0f;
+  if (fabsf(diff) >= 2.0f) {
+    shown_rot = fmodf(roundf(r / 3.0f) * 3.0f + 360.0f, 360.0f);
+  }
+  return shown_rot;
 }
 
 static bool dot_pos(const Person &p, float rot, float *x, float *y) {
@@ -224,6 +244,7 @@ static void hold(lv_event_t *) {
 void screen_kompas(lv_obj_t *c) {
   refresh_data();
   pill_sig[0] = 0;
+  have_shown_rot = false;
   canvas_sig = compute_canvas_sig();
   canvas_drawn = true;
 

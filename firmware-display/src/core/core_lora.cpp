@@ -32,10 +32,12 @@
 // The plaintext starts with the sender's 4-byte frame counter, so a recorded packet can't be replayed.
 #ifdef BOARD_HELTEC_TRACKER   // only on the Tracker; other boards use core_stub.cpp
 #include <Arduino.h>
+#include <atomic>
 #include <Preferences.h>
 #include <mbedtls/md.h>
 #include <limits.h>
 #include "core.h"
+#include "hal/display.h"
 #include <mbedtls/gcm.h>
 #include <SPI.h>
 #include <RadioLib.h>
@@ -108,7 +110,8 @@
 #define CTR_LEN 4
 #define CTR_BLOCK 256         // counters reserved in flash per write
 #define MAX_SENDERS 16
-#define SAVE_EVERY_MS 60000   // flash wears out after ~100k erases, so changes wait up to a minute
+#define SAVE_EVERY_MS 60000     // flash wears out after ~100k erases, so changes wait up to a minute
+#define SAVE_MAX_DEFER_MS 300000  // defer lazy NVS saves while touch is active, up to 5 min max
 
 // Built-in demo group, used until a group is set over Bluetooth or serial. Its key is public, so on it the board
 // sends no real GPS positions.
@@ -211,12 +214,117 @@ uint8_t seenNext = 0;
 char myId[5];
 uint32_t sentCount = 0, recvCount = 0;
 float lastRssi = 0, lastSnr = 0;
+float pktRssi = 0, pktSnr = 0;  // cached per-packet metrics from radioTask (loop() never touches radio SPI)
 String lastText = "";
 char lastFrom[5] = "-";
 String serialLine;
-volatile bool rxFlag = false;
 
-void IRAM_ATTR onDio1() { rxFlag = true; }
+// Dedicated FreeRTOS radio task (core 0, prio 5) owns all radio.* calls after core_begin().
+// Keeps 100-360 ms LoRa transmissions completely off loop()/LVGL while turning around to RX
+// within microseconds of TX_DONE so peer ACKs (+30 ms) are never missed.
+static constexpr uint32_t RADIO_NOTIFY_DIO1 = 1u << 0;
+static constexpr uint32_t RADIO_NOTIFY_TXQ  = 1u << 1;
+
+struct RadioTxItem {
+  uint16_t len;
+  uint8_t frame[256];
+};
+struct RadioRxItem {
+  int16_t state;
+  uint16_t len;
+  float rssi;
+  float snr;
+  uint8_t frame[256];
+};
+
+static TaskHandle_t radioTaskHandle = nullptr;
+static QueueHandle_t radioTxQ = nullptr;
+static QueueHandle_t radioRxQ = nullptr;
+static std::atomic<uint32_t> radioTxCount{0};
+static std::atomic<uint32_t> radioTxFail{0};
+static std::atomic<uint32_t> radioTxTimeout{0};
+static std::atomic<uint32_t> radioLastToaMs{0};
+static std::atomic<uint32_t> radioMaxToaMs{0};
+static std::atomic<uint8_t> radioTxQHwm{0};
+
+void IRAM_ATTR onDio1() {
+  if (radioTaskHandle) {
+    BaseType_t woken = pdFALSE;
+    xTaskNotifyFromISR(radioTaskHandle, RADIO_NOTIFY_DIO1, eSetBits, &woken);
+    if (woken) portYIELD_FROM_ISR();
+  }
+}
+
+static void radioTask(void *) {
+  bool txActive = false;
+  uint32_t txStartMs = 0;
+  uint32_t txDeadline = 0;
+  RadioTxItem tx;
+  RadioRxItem rx;
+
+  for (;;) {
+    TickType_t waitTicks;
+    if (txActive) {
+      int32_t rem = (int32_t)(txDeadline - millis());
+      waitTicks = rem > 0 ? pdMS_TO_TICKS((uint32_t)rem) : 0;
+    } else {
+      waitTicks = pdMS_TO_TICKS(50);
+    }
+
+    uint32_t bits = 0;
+    xTaskNotifyWait(0, RADIO_NOTIFY_DIO1 | RADIO_NOTIFY_TXQ, &bits, waitTicks);
+
+    if (txActive) {
+      bool done = false;
+      if (bits & RADIO_NOTIFY_DIO1) {
+        if (radio.getIrqFlags() & RADIOLIB_SX126X_IRQ_TX_DONE) {
+          radio.finishTransmit();
+          uint32_t toa = millis() - txStartMs;
+          radioLastToaMs.store(toa, std::memory_order_relaxed);
+          if (toa > radioMaxToaMs.load(std::memory_order_relaxed)) radioMaxToaMs.store(toa, std::memory_order_relaxed);
+          radioTxCount.fetch_add(1, std::memory_order_relaxed);
+          done = true;
+        }
+      }
+      if (!done && (int32_t)(millis() - txDeadline) >= 0) {
+        radio.finishTransmit();
+        radioTxTimeout.fetch_add(1, std::memory_order_relaxed);
+        Serial.printf("ERR radio tx timeout\n");
+        done = true;
+      }
+      if (done) {
+        radio.startReceive();
+        txActive = false;
+      }
+    } else if (bits & RADIO_NOTIFY_DIO1) {
+      uint32_t irq = radio.getIrqFlags();
+      if (irq & (RADIOLIB_SX126X_IRQ_RX_DONE | RADIOLIB_SX126X_IRQ_CRC_ERR)) {
+        size_t len = radio.getPacketLength();
+        if (len > sizeof(rx.frame)) len = sizeof(rx.frame);
+        rx.len = (uint16_t)len;
+        rx.state = radio.readData(rx.frame, len);
+        rx.rssi = radio.getRSSI();
+        rx.snr = radio.getSNR();
+        radio.startReceive();
+        if (radioRxQ) xQueueSend(radioRxQ, &rx, 0);
+      }
+    }
+
+    if (!txActive && radioTxQ && xQueueReceive(radioTxQ, &tx, 0) == pdTRUE) {
+      txStartMs = millis();
+      uint32_t toaMs = (uint32_t)(radio.getTimeOnAir(tx.len) / 1000ULL);
+      int16_t st = radio.startTransmit(tx.frame, tx.len);
+      if (st != RADIOLIB_ERR_NONE) {
+        radioTxFail.fetch_add(1, std::memory_order_relaxed);
+        Serial.printf("ERR radio tx %d\n", st);
+        radio.startReceive();
+      } else {
+        txActive = true;
+        txDeadline = txStartMs + (toaMs * 5u) / 4u + 100u;
+      }
+    }
+  }
+}
 
 // Own position: 2 = test position, 1 = GNSS fix, 0 = unknown
 int ownPos(double &lat, double &lon) {
@@ -273,14 +381,25 @@ bool sendOwn(const char *text) {
 }
 
 void sendFrame(const uint8_t *frame, size_t len) {
-  if (!radioOk) {
+  if (!radioOk || !radioTxQ || !radioTaskHandle) {
     Serial.printf("ERR radio not ready\n");
     return;
   }
-  int state = radio.transmit(frame, len);
-  if (state != RADIOLIB_ERR_NONE) Serial.printf("ERR radio tx %d\n", state);
-  rxFlag = false;
-  radio.startReceive();
+  if (len > sizeof(RadioTxItem::frame)) {
+    Serial.printf("ERR packet too long\n");
+    return;
+  }
+  RadioTxItem item;
+  item.len = (uint16_t)len;
+  memcpy(item.frame, frame, len);
+  if (xQueueSend(radioTxQ, &item, 0) != pdTRUE) {
+    radioTxFail.fetch_add(1, std::memory_order_relaxed);
+    Serial.printf("ERR radio tx queue full\n");
+    return;
+  }
+  uint8_t depth = (uint8_t)uxQueueMessagesWaiting(radioTxQ);
+  if (depth > radioTxQHwm.load(std::memory_order_relaxed)) radioTxQHwm.store(depth, std::memory_order_relaxed);
+  xTaskNotify(radioTaskHandle, RADIO_NOTIFY_TXQ, eSetBits);
 }
 
 // Non-blocking ACK queue: waits 30 ms so the sender switches to RX without stalling the MCU/LVGL.
@@ -416,7 +535,7 @@ bool alreadySeen(const char *from, unsigned n) {
 
 void handleRadio(const char *pkt, size_t pktLen) {
   if (!pktLen) return;
-  float rssi = radio.getRSSI(), snr = radio.getSNR();
+  float rssi = pktRssi, snr = pktSnr;
   char kind = pkt[0];
   char a[5] = "", b[5] = "";
   unsigned n = 0;
@@ -516,7 +635,7 @@ void receiveFrame(const uint8_t *frame, size_t len) {
     Serial.printf("RAW %s\n", raw);
   }
   if (len < OVERHEAD + CTR_LEN) return;
-  float rssi = radio.getRSSI();
+  float rssi = pktRssi;
   char hex[2 * 24 + 1];
   if (memcmp(frame, groupId, GID_LEN) != 0) {
     char gid[2 * GID_LEN + 1];
@@ -1081,8 +1200,12 @@ void core_begin() {
   txCtr = txCtrEnd = prefs.getUInt("ctr", 0);  // the first transmit reserves the next block
 
   if (radioOk) {
-    radio.setDio1Action(onDio1);
+    radioTxQ = xQueueCreate(8, sizeof(RadioTxItem));
+    radioRxQ = xQueueCreate(8, sizeof(RadioRxItem));
     radio.startReceive();
+    xTaskCreatePinnedToCore(radioTask, "lora_radio", 4096, nullptr, 5, &radioTaskHandle, 0);
+    radio.setDio1Action(onDio1);
+    if (digitalRead(LORA_DIO1) == HIGH) xTaskNotify(radioTaskHandle, RADIO_NOTIFY_DIO1, eSetBits);
   }
   randomSeed(esp_random());
   initBle();
@@ -1168,21 +1291,22 @@ void core_loop() {
     }
   }
 
-  if (radioOk && rxFlag) {
-    rxFlag = false;
-    uint8_t frame[256];
-    size_t len = radio.getPacketLength();
-    int state = radio.readData(frame, len);
-    radio.startReceive();
-    if (state == RADIOLIB_ERR_NONE) receiveFrame(frame, len);
-    else if (state != RADIOLIB_ERR_CRC_MISMATCH) Serial.printf("ERR radio rx %d\n", state);
+  RadioRxItem rx;
+  while (radioRxQ && xQueueReceive(radioRxQ, &rx, 0) == pdTRUE) {
+    pktRssi = rx.rssi;
+    pktSnr = rx.snr;
+    if (rx.state == RADIOLIB_ERR_NONE) receiveFrame(rx.frame, rx.len);
+    else if (rx.state != RADIOLIB_ERR_CRC_MISMATCH) Serial.printf("ERR radio rx %d\n", rx.state);
   }
 
   serviceAcks();
   serviceLocation();
   serviceOutbox();
   serviceSetup();
-  if ((peersDirty || sendersDirty) && millis() - savedAt >= SAVE_EVERY_MS) saveState();
+  const uint32_t saveAge = millis() - savedAt;
+  if ((peersDirty || sendersDirty) &&
+      ((saveAge >= SAVE_EVERY_MS && !display_touch_busy()) || saveAge >= SAVE_MAX_DEFER_MS))
+    saveState();
 }
 
 void serviceOutbox() {
@@ -1412,6 +1536,16 @@ bool core_take_setup_done() {
   bool r = setupDone;
   setupDone = false;
   return r;
+}
+
+void core_radio_stats(uint32_t *tx_count, uint32_t *tx_fail, uint32_t *tx_timeout,
+                      uint32_t *last_toa_ms, uint32_t *max_toa_ms, uint8_t *tx_q_hwm) {
+  if (tx_count) *tx_count = radioTxCount.load(std::memory_order_relaxed);
+  if (tx_fail) *tx_fail = radioTxFail.load(std::memory_order_relaxed);
+  if (tx_timeout) *tx_timeout = radioTxTimeout.load(std::memory_order_relaxed);
+  if (last_toa_ms) *last_toa_ms = radioLastToaMs.load(std::memory_order_relaxed);
+  if (max_toa_ms) *max_toa_ms = radioMaxToaMs.load(std::memory_order_relaxed);
+  if (tx_q_hwm) *tx_q_hwm = radioTxQHwm.load(std::memory_order_relaxed);
 }
 
 #endif  // BOARD_HELTEC_TRACKER

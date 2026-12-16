@@ -15,7 +15,7 @@
 #define LV_USE_STDLIB_SPRINTF LV_STDLIB_CLIB
 
 #define LV_USE_OS LV_OS_NONE
-#define LV_DEF_REFR_PERIOD 16
+#define LV_DEF_REFR_PERIOD 10                 /* only costs time when something changed; press feedback sooner */
 
 #define LV_DRAW_SW_COMPLEX 1
 #define LV_DRAW_SW_SHADOW_CACHE_SIZE 8

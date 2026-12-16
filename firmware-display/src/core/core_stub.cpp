@@ -19,6 +19,7 @@ static SendState send_state = SendState::None;
 static char send_text[CORE_MAX_TEXT + 1], last_from[CORE_NAME_LEN + 1], last_text[CORE_MAX_TEXT + 1];
 static uint32_t sent_at = 0, recv_count = 0, setup_until = 0, setup_code = 0, flash_until = 0;
 static bool incoming = false, setup_open = false, setup_done = false;
+static String serial_line;
 static const char *const DEFAULTS[] = {"Waar ben je?", "Kom naar mij", "Wacht op mij", "Alles goed", "Bij de bar", "Ga naar huis"};
 static const char *const FAKE[] = {"Alen", "Karel", "Jan Rechter", "Sanne"};
 #define FAKE_N 4
@@ -52,6 +53,17 @@ void core_begin() {
 }
 
 void core_loop() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n') {
+      serial_line.trim();
+      if (serial_line.length() && !core_serial_extra(serial_line.c_str()))
+        Serial.printf("ERR unknown command\n");
+      serial_line = "";
+    } else if (serial_line.length() < 96) {
+      serial_line += c;
+    }
+  }
   static uint32_t tick = 0;
   if (send_state == SendState::Sending && millis() - sent_at > 1200) {
     send_state = SendState::Delivered;
@@ -226,5 +238,17 @@ bool core_take_setup_done() {
   bool r = setup_done;
   setup_done = false;
   return r;
+}
+
+__attribute__((weak)) bool core_serial_extra(const char *) { return false; }
+
+void core_radio_stats(uint32_t *tx_count, uint32_t *tx_fail, uint32_t *tx_timeout,
+                      uint32_t *last_toa_ms, uint32_t *max_toa_ms, uint8_t *tx_q_hwm) {
+  if (tx_count) *tx_count = 0;
+  if (tx_fail) *tx_fail = 0;
+  if (tx_timeout) *tx_timeout = 0;
+  if (last_toa_ms) *last_toa_ms = 0;
+  if (max_toa_ms) *max_toa_ms = 0;
+  if (tx_q_hwm) *tx_q_hwm = 0;
 }
 #endif

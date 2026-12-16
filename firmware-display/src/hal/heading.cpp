@@ -22,6 +22,9 @@
 #include <Preferences.h>
 #include <math.h>
 #include "heading.h"
+#include "display.h"
+
+__attribute__((weak)) bool loop_serial_cmd(const char *) { return false; }
 
 #define DECLINATION 2.5f   // magnetic north is ~2.5 degrees east of true north in the Netherlands
 
@@ -164,7 +167,10 @@ void heading_loop() {
     if (raw[i] < lo[i]) { lo[i] = raw[i]; dirty = true; }
     if (raw[i] > hi[i]) { hi[i] = raw[i]; dirty = true; }
   }
-  if (dirty && calibrated() && millis() - saved_at > 30000) save();
+  const uint32_t save_age = millis() - saved_at;
+  if (dirty && calibrated() &&
+      ((save_age > 30000 && !display_touch_busy()) || save_age > 300000))
+    save();
   if (!calibrated()) {
     have_heading = false;
     return;
@@ -194,9 +200,12 @@ bool heading_get(float *deg) {
 
 int heading_state() { return chip == NONE ? 0 : have_heading ? 2 : 1; }
 
-/* "MAG ..." commands; the LoRa core passes on what it doesn't know. */
+/* "MAG ..." commands; the LoRa core passes on what it doesn't know, and
+ * anything not starting with MAG is forwarded to touch/loop diagnostics. */
 bool core_serial_extra(const char *line) {
-  if (strncmp(line, "MAG", 3) != 0) return false;
+  if (strncmp(line, "MAG", 3) != 0) {
+    return display_serial_cmd(line) || loop_serial_cmd(line);
+  }
   const char *arg = line + 3;
   while (*arg == ' ') arg++;
   if (chip == NONE && heading_begin() == false) {
