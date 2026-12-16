@@ -68,13 +68,13 @@
 #define LED_PIN 18
 #define BUTTON_PIN 0  // USER button, LOW when pressed
 
-// EU868 g3 sub-band (869.4-869.65 MHz, 10% duty cycle). Boards sit on a desk, so low power.
+// EU868 g3 sub-band (869.4-869.65 MHz, 10% duty cycle, up to 27 dBm ERP in NL).
 #define FREQ_MHZ 869.525
 #define BW_KHZ 125.0
 #define SF 7
 #define CR 5
 #define SYNC_WORD RADIOLIB_SX126X_SYNC_WORD_PRIVATE
-#define TX_DBM 2
+#define TX_DBM 22
 
 #define MAX_TEXT 180
 #define OUTBOX 8

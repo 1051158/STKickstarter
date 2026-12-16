@@ -8,7 +8,7 @@
 //   ZJY180 1.8" TFT: ST7735 logic ~4 mA + backlight ~20 mA at full, SLPIN + BL 0 ~0.05 mA
 //   Built-in 0.96" TFT: logic ~2 mA + backlight ~10 mA
 //   UC6580 GNSS dual-band tracking incl. LNA ~33 mA, in reset ~10 mA (unmeasured), VEXT off 0
-//   SX1262 continuous RX, DC-DC regulator ~4.6 mA; TX 2 dBm ~25 mA * airtime
+//   SX1262 continuous RX, DC-DC regulator ~4.6 mA; TX 22 dBm ~118 mA * airtime
 //   ADXL345 12.5 Hz low-power ~0.03 mA; board (LDO quiescent, leakage) ~1 mA
 #include <Arduino.h>
 #include <Preferences.h>
@@ -279,7 +279,7 @@ float estimate_ma() {
 #if defined(BOARD_HELTEC_TRACKER)
   ma += 4.6f;   // SX1262 RX
   const uint32_t up_ms = millis();
-  if (up_ms) ma += 25.f * ci.radio_tx_ms / (float)up_ms;
+  if (up_ms) ma += 118.f * ci.radio_tx_ms / (float)up_ms;
 #endif
   if (ci.accel) ma += 0.03f;
   ma += 1.0f;
