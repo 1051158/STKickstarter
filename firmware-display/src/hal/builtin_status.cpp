@@ -10,6 +10,7 @@ lgfx::LGFX_Device *display_builtin();   // hal/display.cpp: nullptr when there i
 
 static LGFX_Sprite *frame;   // drawn off-screen, then sent at once: no flicker
 static uint32_t last_sig = 0;
+static uint32_t last_draw_ms = 0;
 static bool has_drawn = false;
 
 static const char *compass_point(double deg) {
@@ -61,7 +62,15 @@ void builtin_status_loop() {
   const int hs = heading_state();
   const bool has_hd = (hs == 2 && heading_get(&hd));
 
-  // Dirty check: skip redraw + 25.6 KB shared-SPI transfer when nothing on the status screen changed.
+  // Bucket volatile values (age_s by 10 s / 1 min, heading by 5 deg) so the
+  // 25.6 KB non-DMA shared-SPI push happens ~10x less often, and never while
+  // the user is actively touching the screen (forced at most every 10 s).
+  const int hd_bucket = has_hd ? (((int)hd + 2) / 5) * 5 % 360 : -1;
+  long age_bucket = -1;
+  if (has_peer && p.age_s >= 0) {
+    age_bucket = p.age_s < 60 ? (p.age_s / 10) * 10 : 60 + (p.age_s / 60);
+  }
+
   uint32_t sig = 2166136261u;
   sig = fnv_mix(sig, (uint32_t)g.fix);
   sig = fnv_mix(sig, (uint32_t)g.sats);
@@ -69,11 +78,11 @@ void builtin_status_loop() {
   sig = fnv_mix(sig, (uint32_t)demo);
   sig = fnv_str(sig, hex);
   sig = fnv_mix(sig, (uint32_t)hs);
-  if (has_hd) sig = fnv_mix(sig, (uint32_t)(int)hd);
+  sig = fnv_mix(sig, (uint32_t)hd_bucket);
   sig = fnv_mix(sig, (uint32_t)has_peer);
   if (has_peer) {
     sig = fnv_str(sig, p.name[0] ? p.name : p.id);
-    sig = fnv_mix(sig, (uint32_t)p.age_s);
+    sig = fnv_mix(sig, (uint32_t)age_bucket);
     sig = fnv_mix(sig, (uint32_t)p.has_distance);
     if (p.has_distance) {
       sig = fnv_mix(sig, (uint32_t)(p.distance_m < 1000 ? (int)p.distance_m : (int)(p.distance_m / 100)));
@@ -81,8 +90,10 @@ void builtin_status_loop() {
     }
   }
   if (has_drawn && sig == last_sig) return;
+  if (has_drawn && display_touch_busy() && (millis() - last_draw_ms) < 10000) return;
   last_sig = sig;
   has_drawn = true;
+  last_draw_ms = millis();
 
   LGFX_Sprite &s = *frame;
   s.fillScreen(TFT_BLACK);
@@ -104,7 +115,7 @@ void builtin_status_loop() {
 
   s.setCursor(3, 37);
   s.setTextColor(0xAD55);   // light grey
-  if (has_hd) s.printf("Kompas %.0f %s", hd, compass_point(hd));
+  if (has_hd) s.printf("Kompas %d %s", hd_bucket, compass_point(hd_bucket));
   else if (hs == 1) s.print("Kompas: draai 1x rond");
   else s.print("Kompas: geen");
 
@@ -114,7 +125,11 @@ void builtin_status_loop() {
     s.print("geen vriend gehoord");
   } else {
     s.print(p.name[0] ? p.name : p.id);
-    if (p.age_s >= 0) s.printf("  %lds", p.age_s);
+    if (p.age_s >= 0) {
+      if (p.age_s < 10) s.print("  <10s");
+      else if (p.age_s < 60) s.printf("  %lds", (p.age_s / 10) * 10);
+      else s.printf("  %ldm", p.age_s / 60);
+    }
     s.setCursor(3, 61);
     s.setTextSize(2);
     if (!p.has_distance) s.print("eigen GPS?");

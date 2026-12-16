@@ -240,19 +240,22 @@ const char *const MAP_DIGITS[] = {
     "#", "!", ",", "\"", "[", "]", "+", "=", LV_SYMBOL_BACKSPACE, "\n",
     "abc", "?", "spatie", ".", LV_SYMBOL_OK, ""};
 
-constexpr lv_buttonmatrix_ctrl_t K = (lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_CLICK_TRIG |
-                                                              LV_BUTTONMATRIX_CTRL_NO_REPEAT | 2);
-constexpr lv_buttonmatrix_ctrl_t SPECIAL3 = (lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_CLICK_TRIG |
-                                                                     LV_BUTTONMATRIX_CTRL_NO_REPEAT |
+// Commit characters, Space, Shift and 123/abc on PRESSED so tiny 10-12 px resistive
+// keys never drop from lift-off skew or slight finger slide. Keep CLICK_TRIG only on
+// OK (so a stray touch doesn't submit early). Backspace stays repeatable on hold.
+constexpr lv_buttonmatrix_ctrl_t K = (lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_NO_REPEAT | 2);
+constexpr lv_buttonmatrix_ctrl_t SPECIAL3 = (lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_NO_REPEAT |
                                                                      LV_BUTTONMATRIX_CTRL_CHECKED | 3);
+constexpr lv_buttonmatrix_ctrl_t OK_KEY = (lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_CLICK_TRIG |
+                                                                   LV_BUTTONMATRIX_CTRL_NO_REPEAT |
+                                                                   LV_BUTTONMATRIX_CTRL_CHECKED | 3);
 constexpr lv_buttonmatrix_ctrl_t BKSP = (lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_CHECKED | 3);  // repeats when held
-constexpr lv_buttonmatrix_ctrl_t SPACE = (lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_CLICK_TRIG |
-                                                                  LV_BUTTONMATRIX_CTRL_NO_REPEAT | 8);
+constexpr lv_buttonmatrix_ctrl_t SPACE = (lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_NO_REPEAT | 8);
 const lv_buttonmatrix_ctrl_t CTRL[] = {
     K, K, K, K, K, K, K, K, K, K,
     K, K, K, K, K, K, K, K, K,
     SPECIAL3, K, K, K, K, K, K, K, BKSP,
-    SPECIAL3, K, SPACE, K, SPECIAL3};
+    SPECIAL3, K, SPACE, K, OK_KEY};
 
 void set_map(int m) {
   kb_map = (decltype(kb_map))m;
@@ -370,9 +373,9 @@ void ui_keyboard(const char *title, const char *initial, int max_len, KbMode mod
   lv_obj_remove_style_all(kb_bm);
   lv_obj_set_pos(kb_bm, 0, 38);
   lv_obj_set_size(kb_bm, UI_W, UI_H - 38);
-  lv_obj_set_style_pad_all(kb_bm, 2, 0);
+  lv_obj_set_style_pad_all(kb_bm, 1, 0);
   lv_obj_set_style_pad_row(kb_bm, 2, 0);
-  lv_obj_set_style_pad_column(kb_bm, 2, 0);
+  lv_obj_set_style_pad_column(kb_bm, 1, 0);
   lv_obj_set_style_bg_color(kb_bm, lv_color_hex(th::FIELD), LV_PART_ITEMS);
   lv_obj_set_style_bg_opa(kb_bm, LV_OPA_COVER, LV_PART_ITEMS);
   lv_obj_set_style_radius(kb_bm, 3, LV_PART_ITEMS);

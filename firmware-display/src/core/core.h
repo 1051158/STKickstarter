@@ -99,3 +99,7 @@ bool     core_setup_client();                 // a phone is connected right now
 void     core_setup_start();                  // same as holding USER for 3 s
 void     core_setup_stop();
 bool     core_take_setup_done();              // true once after the app wrote its settings
+
+/* ---- radio task telemetry (for LOOP STAT; zeros on core_stub) ---- */
+void     core_radio_stats(uint32_t *tx_count, uint32_t *tx_fail, uint32_t *tx_timeout,
+                          uint32_t *last_toa_ms, uint32_t *max_toa_ms, uint8_t *tx_q_hwm);

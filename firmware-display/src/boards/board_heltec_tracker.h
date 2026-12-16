@@ -11,16 +11,16 @@
  * screen kept in reset and dark).
  *
  *   module pin   GPIO   header
- *   CLK          41     J3
- *   MOSI         42     J3
- *   MISO         44     J3   (UART0 RX pad; Serial runs over native USB)
- *   CS1  (TFT)   26     J3   (38 with BUILTIN_STATUS 0)
+ *   CLK          41     J3   (optional 33-47 ohm series resistor if wires > 10 cm)
+ *   MOSI         42     J3   (optional 33-47 ohm series resistor if wires > 10 cm)
+ *   MISO         44     J3   (UART0 RX pad; Serial runs over native USB — never call Serial0.begin() on default pins)
+ *   CS1  (TFT)   26     J3   (38 with BUILTIN_STATUS 0; safe on S3FN8 without PSRAM, DO NOT use GPIO 26 on PSRAM S3 variants)
  *   DC           40     J3
  *   RES           7     J3
  *   BLK          37     J2
  *   CS2  (touch)  4     J3
- *   PEN          17     J3
- *   VCC 3V3, GND
+ *   PEN          17     J3   (open-drain PENIRQ: internal pull-up enabled in firmware; 10 kOhm to 3V3 recommended on hardware)
+ *   VCC 3V3, GND             (add 10 uF + 100 nF decoupling at module VCC/GND; close J1 if module has a 662K LDO)
  *
  * Still free: 43. Used by the LoRa firmware: 5/6 (tilt), 8-14 (radio),
  * 33-36 (GNSS), 3 (Vext), 18 (LED), 0 (USER button).

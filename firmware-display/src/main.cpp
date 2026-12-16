@@ -32,6 +32,52 @@
 static constexpr uint32_t SETUP_HOLD_MS = 3000;    // phone pairing (the core does this on the Tracker)
 static constexpr uint32_t RESET_HOLD_MS = 10000;   // screen settings + touch calibration
 
+#ifndef DISPLAY_TEST
+struct LoopTiming {
+  uint32_t iters = 0;
+  uint64_t core_sum = 0, head_sum = 0, lv_sum = 0, status_sum = 0, disp_sum = 0;
+  uint32_t core_max = 0, head_max = 0, lv_max = 0, status_max = 0, disp_max = 0;
+  uint32_t gap_max = 0, last_iter_us = 0;
+
+  void reset() {
+    iters = 0;
+    core_sum = head_sum = lv_sum = status_sum = disp_sum = 0;
+    core_max = head_max = lv_max = status_max = disp_max = 0;
+    gap_max = 0;
+    last_iter_us = 0;
+  }
+};
+static LoopTiming loop_stat;
+
+bool loop_serial_cmd(const char *line) {
+  if (strcmp(line, "LOOP STAT") != 0) return false;
+  const uint32_t n = loop_stat.iters ? loop_stat.iters : 1;
+  uint32_t fl_n = 0, fl_avg = 0, fl_max = 0;
+  display_flush_stats(&fl_n, &fl_avg, &fl_max);
+  uint32_t tx_n = 0, tx_fail = 0, tx_to = 0, toa_last = 0, toa_max = 0;
+  uint8_t q_hwm = 0;
+  core_radio_stats(&tx_n, &tx_fail, &tx_to, &toa_last, &toa_max, &q_hwm);
+  Serial.printf("# loop: %lu iters, max_gap=%lu us\n", (unsigned long)loop_stat.iters,
+                (unsigned long)loop_stat.gap_max);
+  Serial.printf("#   core_loop      avg=%lu max=%lu us\n", (unsigned long)(loop_stat.core_sum / n),
+                (unsigned long)loop_stat.core_max);
+  Serial.printf("#   heading_loop   avg=%lu max=%lu us\n", (unsigned long)(loop_stat.head_sum / n),
+                (unsigned long)loop_stat.head_max);
+  Serial.printf("#   lv_timer       avg=%lu max=%lu us (flush: %lu calls, avg=%lu max=%lu us)\n",
+                (unsigned long)(loop_stat.lv_sum / n), (unsigned long)loop_stat.lv_max,
+                (unsigned long)fl_n, (unsigned long)fl_avg, (unsigned long)fl_max);
+  Serial.printf("#   builtin_status avg=%lu max=%lu us\n", (unsigned long)(loop_stat.status_sum / n),
+                (unsigned long)loop_stat.status_max);
+  Serial.printf("#   display_loop   avg=%lu max=%lu us\n", (unsigned long)(loop_stat.disp_sum / n),
+                (unsigned long)loop_stat.disp_max);
+  Serial.printf("#   radio task     tx=%lu fail=%lu timeout=%lu toa_last=%lu toa_max=%lu ms q_hwm=%u\n",
+                (unsigned long)tx_n, (unsigned long)tx_fail, (unsigned long)tx_to,
+                (unsigned long)toa_last, (unsigned long)toa_max, (unsigned)q_hwm);
+  loop_stat.reset();
+  return true;
+}
+#endif
+
 static uint32_t tick_cb() { return millis(); }
 
 /* USER/BOOT button. Hold 10 s: forget colour and the touch
@@ -104,17 +150,53 @@ void setup() {
 }
 
 void loop() {
+  const uint32_t t0 = micros();
+  if (loop_stat.last_iter_us) {
+    const uint32_t gap = t0 - loop_stat.last_iter_us;
+    if (gap > loop_stat.gap_max) loop_stat.gap_max = gap;
+  }
+  loop_stat.last_iter_us = t0;
+
   check_button();
+  const uint32_t t_core0 = micros();
   core_loop();
+  const uint32_t dt_core = micros() - t_core0;
 #ifdef BUILTIN_SCREEN
+  loop_stat.iters++;
+  loop_stat.core_sum += dt_core;
+  if (dt_core > loop_stat.core_max) loop_stat.core_max = dt_core;
   builtin_screen_loop();
   delay(2);
   return;
 #endif
+  const uint32_t t_head0 = micros();
   heading_loop();
+  const uint32_t dt_head = micros() - t_head0;
+
+  const uint32_t t_lv0 = micros();
   const uint32_t idle_ms = lv_timer_handler();
+  const uint32_t dt_lv = micros() - t_lv0;
+
+  const uint32_t t_st0 = micros();
   builtin_status_loop();
+  const uint32_t dt_st = micros() - t_st0;
+
+  const uint32_t t_dp0 = micros();
   display_loop();
+  const uint32_t dt_dp = micros() - t_dp0;
+
+  loop_stat.iters++;
+  loop_stat.core_sum += dt_core;
+  if (dt_core > loop_stat.core_max) loop_stat.core_max = dt_core;
+  loop_stat.head_sum += dt_head;
+  if (dt_head > loop_stat.head_max) loop_stat.head_max = dt_head;
+  loop_stat.lv_sum += dt_lv;
+  if (dt_lv > loop_stat.lv_max) loop_stat.lv_max = dt_lv;
+  loop_stat.status_sum += dt_st;
+  if (dt_st > loop_stat.status_max) loop_stat.status_max = dt_st;
+  loop_stat.disp_sum += dt_dp;
+  if (dt_dp > loop_stat.disp_max) loop_stat.disp_max = dt_dp;
+
   delay(idle_ms > 2 ? 2 : (idle_ms == 0 ? 1 : idle_ms));
 }
 #endif  // DISPLAY_TEST

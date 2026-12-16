@@ -24,7 +24,7 @@ void ui_clickable(lv_obj_t *o, lv_event_cb_t cb, void *user_data) {
   lv_obj_add_flag(o, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_flag(o, LV_OBJ_FLAG_EVENT_BUBBLE);        // the screen still sees swipes
   lv_obj_add_flag(o, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
-  lv_obj_set_ext_click_area(o, 3);   // a bit easier to hit (screens may set more after this)
+  lv_obj_set_ext_click_area(o, 6);   // generous resistive hit target (screens may set more after this)
   if (cb) lv_obj_add_event_cb(o, cb, LV_EVENT_CLICKED, user_data);
   lv_obj_set_style_border_color(o, lv_color_white(), LV_STATE_PRESSED);   // pressed: white edge
   lv_obj_set_style_border_width(o, 1, LV_STATE_PRESSED);

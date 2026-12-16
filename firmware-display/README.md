@@ -131,6 +131,29 @@ Settings at the top of `src/hal/display.cpp`:
 * **Colours negative:** `TFT_INVERT true`.
 * **Picture shifted / noisy edge:** `TFT_OFFSET_X 2`, `TFT_OFFSET_Y 1`.
 * **Stripes:** lower `TFT_SPI_FREQ` to 20 MHz, or use shorter wires.
-* **Screen stays white:** check CS1 (38) and CS2 (4), and that RES goes to 7, not 39.
-* **Touch off:** hold USER for 10 s and calibrate again.
+* **Screen stays white:** check CS1 (26, or 38 with `BUILTIN_STATUS=0`) and CS2 (4), and that RES goes to 7, not 39.
+* **Touch off:** hold USER for 10 s (or send `RECAL` over Serial) and run the 5-point calibration with a fingernail or stylus.
 * **"ERR radio init" on serial:** the screen still works, but nothing goes out over LoRa. Check the antenna and the board version (V1.0 isn't supported).
+
+### Hardware & wiring checklist for crisp resistive touch
+
+The ZJY180-TV2.0 uses a 4-wire resistive XPT2046 overlay (not capacitive). To get the best possible hardware response:
+
+1. **PEN pin (optional):** By default `platformio.ini` enables `-D TOUCH_NO_IRQ` (polls XPT2046 pressure over SPI in ~218 µs every 10 ms) so a loose `PEN` wire can never break touch. If you comment out `-D TOUCH_NO_IRQ` to use the `PEN` interrupt (GPIO 17), the firmware enables ESP32's internal ~45 kΩ pull-up and a **10 kΩ resistor from PEN to 3V3** is recommended.
+2. **SPI signal integrity:** Keep jumper wires **under 15 cm**, run a **GND wire alongside CLK (41)**, and optionally add **33–47 Ω series resistors on CLK and MOSI** at the ESP32 side to prevent double-clocking on the XPT2046. (If long wires cause touch errors, add `-D TOUCH_SPI_FREQ=1000000` in `platformio.ini`.)
+3. **Clean power:** Place **10 µF + 100 nF** decoupling capacitors across VCC/GND at the display module. If the ZJY180 board has a `662K` 3.3 V regulator with a solder jumper `J1`, bridge `J1` when powering from 3.3 V.
+4. **Mechanics:** Peel off the shipping protective film, make sure any enclosure doesn't press on the panel edges (causes stuck `PEN=0`), and use a **fingernail or ~1 mm rounded stylus** (a flat soft fingertip spreads pressure over too much area).
+5. **GPIO notes:** Never call `Serial0.begin()` with default pins (GPIO 44 is `MISO`). GPIO 26 (`CS1`) is safe on the Tracker's ESP32-S3**FN8** (no PSRAM), but conflicts with PSRAM CS on S3R2/S3R8 boards.
+
+### Serial touch & performance diagnostics (115200 baud)
+
+* `TOUCH STAT` — 5 s summary: poll count, max poll gap (loop stalls), SPI read µs, valid/rejected/integrity-error counts, lost taps, press & release latency from PEN ISR.
+* `TOUCH RAW` — streams 5 s of raw `x y z1 z2 zStart zEnd spread PEN` at 20 Hz for tuning pressure thresholds.
+* `TOUCH Z <on> <hold>` — live-tune pressure thresholds (defaults: `250` press, `140` hold).
+* `TOUCH JITTER` — hold still for 3 s to measure σ and peak-to-peak noise in raw units and pixels (also compare backlight brightness 255 DC vs 200 PWM).
+* `TOUCH SPI` — 200 reads of internal XPT2046 channels (`TEMP0/VBAT/AUX`) to verify MISO/SCLK wiring integrity.
+* `TOUCH LOG on|off` — toggle live `# touch:` event logging at runtime.
+* `TOUCH CAL` — run the 5-point calibration right away without rebooting.
+* `LOOP STAT` — per-stage µs breakdown (`core_loop`, `heading_loop`, `lv_timer_handler`, DMA flush, `builtin_status`, `display_loop`) plus non-blocking radio task TX/queue stats.
+* `RECAL` — clear saved calibration and reboot into the 5-point calibration.
+* **`env:heltec_tracker_display_test`** — standalone hardware test (no LVGL/LoRa): 9-point accuracy check (error in px), calibrated drag trail, live PEN/Z readout, and tap-latency box.
