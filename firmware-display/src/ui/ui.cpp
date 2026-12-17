@@ -79,7 +79,8 @@ static uint32_t screen_sig() {
       Person ps[PEOPLE_MAX];
       const int n = people_list(ps, PEOPLE_MAX);
       uint32_t sum = 0;   // order doesn't matter, names do
-      for (int i = 0; i < n; i++) sum += hash(2166136261u, ps[i].name) + ps[i].located;
+      for (int i = 0; i < n; i++)
+        sum += hash(2166136261u, ps[i].name) + ps[i].color * 31 + ps[i].located + 2 * ps[i].lost;
       return h + sum;
     }
     case Screen::Berichten: return hash(h, group_name()) + chat_revision();
@@ -98,6 +99,7 @@ static void build_current() {
     case Screen::Berichten: screen_berichten(content); break;
     case Screen::Groep:     screen_groep(content); break;
     case Screen::Koppel:    screen_koppel(content); break;
+    case Screen::Kwijt:     screen_kwijt(content); break;
   }
   built_sig = screen_sig();
   heading_set_active(current == Screen::Kompas);
@@ -125,7 +127,10 @@ static void schedule_build() {
   lv_async_call(build_async, nullptr);
 }
 
+static void kb_hide();
+
 void ui_show(Screen s) {
+  if (core_is_lost() && s != Screen::Koppel) s = Screen::Kwijt;   // nothing else to see on a lost board
   if (main_index(s) >= 0) last_main = s;
   current = s;
   schedule_build();
@@ -225,6 +230,26 @@ static void core_watch(lv_timer_t *) {
     seen_core_rev = rev;
     settings_sync();   // the phone app or the Mac app may have renamed the board
     chat_poll();
+
+    static bool was_lost = false;
+    const bool lost = core_is_lost();
+    if (lost != was_lost) {
+      was_lost = lost;
+      kb_hide();
+      if (lost || current == Screen::Kwijt) ui_show(Screen::Kompas);   // a lost board goes to Kwijt instead
+      return;
+    }
+    if (lost) {   // no names, messages or "zoekt je" for the finder
+      if (current == Screen::Koppel && !core_setup_open()) ui_show(Screen::Kwijt);
+      return;
+    }
+    char who[CORE_NAME_LEN + 1];
+    bool found;
+    if (core_take_lost_news(who, &found)) {
+      char buf[48];
+      snprintf(buf, sizeof(buf), found ? "De Vindje van %s is terug" : "De Vindje van %s is kwijt", who);
+      ui_toast(buf, 4000);
+    }
 
     if (current == Screen::Naam && !onboarded && userName.length()) {   // named by the phone app
       onboarded = true;
@@ -427,6 +452,10 @@ void kb_event(lv_event_t *) {
 void kb_cancel(lv_event_t *) { kb_close(false); }
 
 }  // namespace
+
+static void kb_hide() {
+  if (kb_root) kb_close(false);
+}
 
 void ui_keyboard(const char *title, const char *initial, int max_len, KbMode mode, KbDone done,
                  void *user_data) {

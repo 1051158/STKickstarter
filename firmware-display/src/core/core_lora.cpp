@@ -27,7 +27,10 @@
 //                          PEER <id> <lat> <lon> <age_s> <dist_m> <bearing> <rssi> <snr> | FINDME <from> | FINDSENT
 //                          age_s is -1 for a position saved before a restart
 // Radio packets:          M <from> <n> <text> | A <acker> <origFrom> <n> | R <reader> <origFrom> <n>
-//                         P <from> <lat> <lon> | F <from>
+//                         P <from> <lat> <lon>[ L] | F <from>
+//                         N <from> <color RRGGBB> <flags> <name>: who I am. Flags: L lost, ? please tell me who you are, - none
+//                         K <from> <lost board> <tag hex16>: lock yourself, your owner lost you
+//                         X <from> <tag hex16>: the lost board's answer to a K that is no longer valid
 // Each radio packet travels encrypted for one group: [group ID 4][nonce 12][AES-128-GCM ciphertext][tag 16].
 // The plaintext starts with the sender's 4-byte frame counter, so a recorded packet can't be replayed.
 #ifdef BOARD_HELTEC_TRACKER   // only on the Tracker; other boards use core_stub.cpp
@@ -37,6 +40,7 @@
 #include <mbedtls/md.h>
 #include <limits.h>
 #include "core.h"
+#include "members.h"
 #include "hal/display.h"
 #include "hal/power.h"
 #include "boards/board.h"
@@ -98,13 +102,15 @@
 #define GNSS_CONFIG "$CFGSYS,h35155\r\n"
 #define FLASH_MS 10000
 #define LONG_PRESS_MS 800
-#define MAX_PEERS 8
+#define MAX_PEERS MAX_FRIENDS
 #define PRESET_N0 100000     // presets sent from the board count from here; the Mac app uses 1-65535
 #define SETUP_PRESS_MS 3000  // holding the button this long opens the setup window
 #define SETUP_OPEN_MS 120000
 #define SETUP_TRIES 3        // wrong codes before the window closes
-#define NAME_LEN 12
-#define MAX_FRIENDS 8
+#define SECRET_LEN 16
+#define NAME_EVERY_MS 300000       // who I am: name and colour, ~120 ms on air
+#define NAME_EVERY_LOST_MS 60000   // a lost board without a GPS fix is only heard through this
+#define NAME_ASK_MS 120000         // ask unknown boards who they are at most this often
 
 #define GID_LEN 4
 #define NONCE_LEN 12
@@ -166,19 +172,34 @@ struct Peer {
 };
 Peer peers[MAX_PEERS];
 
-// Names the user gave over Bluetooth: the board's own and its friends', by board ID.
-struct Friend {
-  char id[5];
-  char name[NAME_LEN + 1];
-};
-Friend friends[MAX_FRIENDS];
+// The people in the group: from the app over Bluetooth, and from the boards themselves over the radio (N packets).
+// Only loop() changes it; the Bluetooth task copies it under bleMux.
+Members members;
 char myName[NAME_LEN + 1] = "";
+uint32_t myColor = 0;          // 0xRRGGBB, 0 = never set
+uint32_t nextNameAt = 0, askedAt = 0;
+bool askNames = true;          // the next N packet asks the others who they are
+
+// Lost mode. The app gives the board a secret at setup. A lock request carries a tag made from it, so only the
+// owner can lock this board, and only the owner's phone can unlock it.
+bool lostMode = false;
+uint8_t secret[SECRET_LEN];
+bool haveSecret = false;
+uint32_t lockAt[MAX_FRIENDS];  // when to repeat members.locks[i], 0 = not now
+uint8_t voidTag[LOCK_TAG_LEN]; // answer to an old lock request
+uint32_t voidAt = 0;
+char lostNewsId[5] = "";       // the UI shows this once
+bool lostNewsFound = false;
 
 // The friend's name for a board ID, or the ID itself
 const char *nameOf(const char *id) {
-  for (auto &f : friends)
-    if (f.id[0] && strcmp(f.id, id) == 0) return f.name;
-  return id;
+  Friend *f = members.find(id);
+  return f ? f->name : id;
+}
+
+void soon(uint32_t &at, uint32_t ms) {
+  const uint32_t t = (millis() + ms) | 1;
+  if (!at || (int32_t)(at - t) > 0) at = t;
 }
 
 // Setup window. The Bluetooth callbacks run in the NimBLE task: they check a write and set an event, loop() acts on it.
@@ -233,6 +254,7 @@ uint8_t seenNext = 0;
 
 char myId[5];
 uint32_t sentCount = 0, recvCount = 0;
+portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;  // guards what loop() and the Bluetooth task share
 float lastRssi = 0, lastSnr = 0;
 float pktRssi = 0, pktSnr = 0;  // cached per-packet metrics from radioTask (loop() never touches radio SPI)
 String lastText = "";
@@ -571,6 +593,121 @@ bool alreadySeen(const char *from, unsigned n) {
   return false;
 }
 
+void toHex(const uint8_t *b, size_t n, char *out);
+bool fromHex(const char *s, uint8_t *out, size_t n);
+
+void saveMembers() {
+  prefs.putBytes("friends", members.friends, sizeof(members.friends));
+  prefs.putBytes("locks", members.locks, sizeof(members.locks));
+}
+
+// What the owner's phone puts in a lock request: SHA-256("VINDJE LOST" + secret + board ID), first 8 bytes.
+void lockTag(uint8_t out[LOCK_TAG_LEN]) {
+  uint8_t text[11 + SECRET_LEN + 4], hash[32];
+  memcpy(text, "VINDJE LOST", 11);
+  memcpy(text + 11, secret, SECRET_LEN);
+  memcpy(text + 11 + SECRET_LEN, myId, 4);
+  mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), text, sizeof(text), hash);
+  memcpy(out, hash, LOCK_TAG_LEN);
+}
+
+void setLost(bool lost) {
+  if (lost == lostMode) return;
+  lostMode = lost;
+  prefs.putBool("lost", lost);
+  for (auto &p : outbox) p.active = false;
+  Serial.printf("LOST %s\n", lost ? "on" : "off");
+  nextNameAt = 0;
+  soon(nextNameAt, 500);   // tell the group
+  nextPosAt = millis() + 1500;
+  power_note_activity(PowerWake::SETUP);
+  drawScreen();
+}
+
+// A board told whether it is lost, in a position or name packet.
+void heardMember(const char *id, bool lost) {
+  const Heard h = members.heard(id, lost);
+  if (h == Heard::SendLock) {
+    const int i = members.lockFor(id) - members.locks;
+    soon(lockAt[i], random(200, 1500));   // a random wait, because other boards repeat the same request
+  } else if (h != Heard::Nothing) {
+    strcpy(lostNewsId, id);
+    lostNewsFound = h == Heard::NowFound;
+    Serial.printf("%s %s\n", lostNewsFound ? "FOUND" : "LOST", id);
+    saveMembers();
+    drawScreen();
+  }
+}
+
+// N, K and X packets: who is who, and who is lost.
+void handleMember(const char *pkt) {
+  char a[5] = "", b[5] = "", flag = 0, hex[17] = "";
+  uint8_t tag[LOCK_TAG_LEN];
+  unsigned long color = 0;
+  int textAt = 0;
+  if (demoGroup) return;
+  if (sscanf(pkt, "N %4s %6lx %c %n", a, &color, &flag, &textAt) == 3) {
+    if (strcmp(a, myId) == 0) return;
+    taskENTER_CRITICAL(&bleMux);
+    const bool changed = members.learn(a, textAt ? pkt + textAt : "", color, millis());
+    taskEXIT_CRITICAL(&bleMux);
+    if (changed) {
+      Serial.printf("FRIEND %s %s\n", a, nameOf(a));
+      saveMembers();
+      drawScreen();
+    }
+    if (flag == '?') soon(nextNameAt, random(500, 5000));
+    heardMember(a, flag == 'L');
+  } else if (sscanf(pkt, "K %4s %4s %16s", a, b, hex) == 3 && fromHex(hex, tag, sizeof(tag))) {
+    if (strcmp(b, myId) == 0) {
+      uint8_t mine[LOCK_TAG_LEN];
+      lockTag(mine);
+      if (haveSecret && memcmp(tag, mine, sizeof(tag)) == 0) {
+        if (lostMode) soon(nextNameAt, random(200, 1000));   // they missed that we are locked
+        setLost(true);
+      } else {
+        memcpy(voidTag, tag, sizeof(tag));
+        soon(voidAt, random(200, 1000));
+      }
+      return;
+    }
+    for (int i = 0; i < MAX_FRIENDS; i++)   // someone else just sent it: no need to repeat it now
+      if (members.locks[i].id[0] && strcmp(members.locks[i].id, b) == 0) lockAt[i] = 0;
+    if (members.addLock(b, tag)) saveMembers();
+  } else if (sscanf(pkt, "X %4s %16s", a, hex) == 2 && fromHex(hex, tag, sizeof(tag))) {
+    if (members.dropLock(a, tag)) saveMembers();
+  }
+}
+
+void serviceMembers() {
+  const uint32_t now = millis();
+  char pkt[48];
+  if (demoGroup) return;   // anyone can read along there, so no names
+  if ((int32_t)(now - nextNameAt) >= 0) {
+    const int k = snprintf(pkt, sizeof(pkt), "N %s %06lX %c %s", myId, (unsigned long)myColor,
+                           lostMode ? 'L' : askNames ? '?' : '-', myName);
+    transmit(pkt, (size_t)k);
+    askNames = false;
+    nextNameAt = (now + (lostMode ? NAME_EVERY_LOST_MS : NAME_EVERY_MS) + random(0, 10000)) | 1;
+  }
+  for (int i = 0; i < MAX_FRIENDS; i++) {
+    if (!lockAt[i] || (int32_t)(now - lockAt[i]) < 0) continue;
+    lockAt[i] = 0;
+    if (!members.locks[i].id[0] || members.locks[i].confirmed) continue;
+    char hex[2 * LOCK_TAG_LEN + 1];
+    toHex(members.locks[i].tag, LOCK_TAG_LEN, hex);
+    const int k = snprintf(pkt, sizeof(pkt), "K %s %s %s", myId, members.locks[i].id, hex);
+    transmit(pkt, (size_t)k);
+    Serial.printf("LOCKSENT %s\n", members.locks[i].id);
+  }
+  if (voidAt && (int32_t)(now - voidAt) >= 0) {
+    voidAt = 0;
+    char hex[2 * LOCK_TAG_LEN + 1];
+    toHex(voidTag, LOCK_TAG_LEN, hex);
+    transmit(pkt, (size_t)snprintf(pkt, sizeof(pkt), "X %s %s", myId, hex));
+  }
+}
+
 void handleRadio(const char *pkt, size_t pktLen) {
   if (!pktLen) return;
   float rssi = pktRssi, snr = pktSnr;
@@ -578,6 +715,17 @@ void handleRadio(const char *pkt, size_t pktLen) {
   char a[5] = "", b[5] = "";
   unsigned n = 0;
   int textAt = 0;
+
+  if (!demoGroup && sscanf(pkt, "%*c %4s", a) == 1 && strcmp(a, myId) != 0) {
+    const Friend *f = members.find(a);
+    if ((!f || !f->color) && (!askedAt || millis() - askedAt > NAME_ASK_MS)) {   // who is this?
+      askedAt = millis() | 1;
+      askNames = true;
+      soon(nextNameAt, random(1000, 4000));
+    }
+  }
+  if (strchr("NKX", kind)) return handleMember(pkt);
+  if (lostMode && strchr("MAR", kind)) return;   // nobody reads it here, so don't answer or keep it
 
   if (kind == 'M' && sscanf(pkt, "M %4s %u %n", a, &n, &textAt) == 2 && textAt > 0) {
     if (strcmp(a, myId) == 0) return;
@@ -612,7 +760,7 @@ void handleRadio(const char *pkt, size_t pktLen) {
     Serial.printf("READ %s %u\n", a, n);
   } else if (kind == 'P' && sscanf(pkt, "P %4s %n", a, &textAt) == 1 && textAt > 0 && strcmp(a, myId) != 0) {
     char *end;
-    double plat = strtod(pkt + textAt, &end), plon = strtod(end, nullptr);
+    double plat = strtod(pkt + textAt, &end), plon = strtod(end, &end);
     if (plat < -90 || plat > 90 || plon < -180 || plon > 180) return;
     Peer *slot = nullptr;
     for (auto &p : peers)
@@ -625,6 +773,7 @@ void handleRadio(const char *pkt, size_t pktLen) {
     strcpy(slot->id, a);
     peersDirty = true;
     if (isNew) saveState();
+    heardMember(a, *end && strstr(end, " L"));
     nextReportAt = 0;  // report the new position right away
     drawScreen();
   } else if (kind == 'F' && sscanf(pkt, "F %4s", a) == 1 && strcmp(a, myId) != 0) {
@@ -733,7 +882,18 @@ void useGroup(const uint8_t *gid, const uint8_t *key, bool demo) {
 // Joins a group from 4 ID bytes and 16 key bytes, as sent by GROUP over serial or the group characteristic.
 // Null or the demo group's own bytes go back to the demo group. Stored, so the group survives a restart.
 void setGroup(const uint8_t *group, bool clearLabel = true) {
+  uint8_t now[GID_LEN + 16];
+  if (clearLabel && group && !demoGroup && prefs.getBytesLength("group") == sizeof(now) &&
+      prefs.getBytes("group", now, sizeof(now)) == sizeof(now) && memcmp(group, now, sizeof(now)) == 0) {
+    printGroup();  // the app connects again with the same group: keep the positions and the last message
+    return;
+  }
   saveState();  // the old group's replay table, before it is swapped out
+  taskENTER_CRITICAL(&bleMux);
+  members.clear();  // other people
+  taskEXIT_CRITICAL(&bleMux);
+  memset(lockAt, 0, sizeof(lockAt));
+  saveMembers();
   if (clearLabel) {
     groupLabel[0] = groupPin[0] = 0;  // core_group_join() sets these directly without redundant flash erases
     prefs.remove("glabel");
@@ -747,13 +907,16 @@ void setGroup(const uint8_t *group, bool clearLabel = true) {
     useGroup(group, group + GID_LEN, false);
   }
   forgetState();
+  askNames = true;
+  nextNameAt = 0;
+  soon(nextNameAt, random(1000, 3000));
   printGroup();
   drawScreen();
 }
 
 void printNames() {
   if (myName[0]) Serial.printf("NAME %s\n", myName);
-  for (auto &f : friends)
+  for (auto &f : members.friends)
     if (f.id[0]) Serial.printf("FRIEND %s %s\n", f.id, f.name);
   for (int i = 0; i < numPresets; i++) Serial.printf("PRESETTEXT %d %s\n", i + 1, presets[i]);
 }
@@ -790,23 +953,30 @@ bool parsePresets(const uint8_t *d, size_t n, char out[MAX_PRESETS][PRESET_LEN +
 #define NAME_CHR "424f0004-ceeb-4013-a183-aeb2de5dbed2"
 #define FRIENDS_CHR "424f0005-ceeb-4013-a183-aeb2de5dbed2"
 #define PRESETS_CHR "424f0006-ceeb-4013-a183-aeb2de5dbed2"
-#define GATT_VERSION 2  // raise when characteristics are added or removed
+#define COLOR_CHR "424f0007-ceeb-4013-a183-aeb2de5dbed2"    // 3 bytes: red, green, blue
+#define SECRET_CHR "424f0008-ceeb-4013-a183-aeb2de5dbed2"   // 16 bytes: sets the secret, or proves it to a lost board
+#define LOCK_CHR "424f0009-ceeb-4013-a183-aeb2de5dbed2"     // board ID (4 characters) + tag (8 bytes): that board is lost
+#define GATT_VERSION 3  // raise when characteristics are added or removed
 
 enum {
   EV_UNLOCKED = 1, EV_WRONG = 2, EV_LOCKED = 4, EV_BAD = 8, EV_GROUP = 16, EV_NAME = 32, EV_FRIENDS = 64,
-  EV_CLOSE = 128, EV_PRESETS = 256
+  EV_CLOSE = 128, EV_PRESETS = 256, EV_COLOR = 512, EV_SECRET = 1024, EV_LOCK = 2048, EV_FOUND = 4096
 };
-portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;  // guards bleEvents, newGroup and newPresets between the two tasks
 uint16_t bleEvents = 0;
 uint8_t newGroup[GID_LEN + 16];
 char newPresets[MAX_PRESETS][PRESET_LEN + 1];
 int newPresetCount = 0;
+Friend newFriends[MAX_FRIENDS];
+char newName[NAME_LEN + 1];
+uint32_t newColor = 0;
+uint8_t newSecret[SECRET_LEN];
+Lock newLock;
 // Only the connection that wrote the right code may write, so a second client that connected earlier gets nothing.
 volatile uint16_t unlockedConn = BLE_HS_CONN_HANDLE_NONE;
 volatile bool wrote = false;
 uint8_t wrongTries = 0;
 NimBLEServer *bleServer;
-NimBLECharacteristic *unlockChr, *groupChr, *nameChr, *friendsChr, *presetsChr;
+NimBLECharacteristic *unlockChr, *groupChr, *nameChr, *friendsChr, *presetsChr, *colorChr, *secretChr, *lockChr;
 
 void bleEvent(uint16_t ev) {
   taskENTER_CRITICAL(&bleMux);
@@ -858,22 +1028,30 @@ struct SetupCallbacks : NimBLEServerCallbacks, NimBLECharacteristicCallbacks {
     if (nameChr) nameChr->setValue("");
     if (friendsChr) friendsChr->setValue("");
     if (presetsChr) presetsChr->setValue("");
+    if (colorChr) colorChr->setValue("");
     if (wrote && writer) bleEvent(EV_CLOSE);
   }
 
-  // Name and friends are only written in this task, so reading them here needs no lock. Like writes, they wait for
-  // the code: before that a read returns nothing.
+  // Like writes, reads wait for the code: before that they return nothing. On a lost board they also wait for the
+  // secret.
   void onRead(NimBLECharacteristic *c, NimBLEConnInfo &info) override {
     bool mine = info.getConnHandle() == unlockedConn;
     if (c == unlockChr) {
-      c->setValue((uint8_t)mine);
-    } else if (!mine) {
+      c->setValue((uint8_t)(!mine ? 0 : lostMode ? 2 : 1));   // 2: unlocked, but the board wants the secret first
+    } else if (!mine || lostMode) {
       c->setValue("");
     } else if (c == nameChr) {
       c->setValue(myName);
+    } else if (c == colorChr) {
+      const uint8_t rgb[3] = {(uint8_t)(myColor >> 16), (uint8_t)(myColor >> 8), (uint8_t)myColor};
+      c->setValue(rgb, sizeof(rgb));
     } else if (c == friendsChr) {
       String text;
-      for (auto &f : friends)
+      Friend copy[MAX_FRIENDS];
+      taskENTER_CRITICAL(&bleMux);
+      memcpy(copy, members.friends, sizeof(copy));
+      taskEXIT_CRITICAL(&bleMux);
+      for (auto &f : copy)
         if (f.id[0]) text += (text.length() ? "\n" : "") + String(f.id) + " " + f.name;
       c->setValue(text.c_str());
     } else if (c == presetsChr) {
@@ -901,6 +1079,18 @@ struct SetupCallbacks : NimBLEServerCallbacks, NimBLECharacteristicCallbacks {
       return;
     }
     if (info.getConnHandle() != unlockedConn) return bleEvent(EV_LOCKED);
+    if (c == secretChr && n == SECRET_LEN && lostMode) {
+      // The finder can read the code on the screen, but only the owner's phone has the secret.
+      if (!haveSecret || memcmp(d, secret, SECRET_LEN) == 0) {
+        lostMode = false;   // the writes that follow are accepted right away; loop() saves it and tells the group
+        bleEvent(EV_FOUND);
+        wrote = true;
+      } else {
+        bleEvent(++wrongTries >= SETUP_TRIES ? EV_WRONG | EV_CLOSE : EV_WRONG);
+      }
+      return;
+    }
+    if (lostMode) return bleEvent(EV_LOCKED);
     Friend parsed[MAX_FRIENDS];
     char parsedPresets[MAX_PRESETS][PRESET_LEN + 1];
     int presetCount;
@@ -910,12 +1100,34 @@ struct SetupCallbacks : NimBLEServerCallbacks, NimBLECharacteristicCallbacks {
       bleEvents |= EV_GROUP;
       taskEXIT_CRITICAL(&bleMux);
     } else if (c == nameChr && n <= NAME_LEN && printable(d, n)) {
-      memset(myName, 0, sizeof(myName));
-      memcpy(myName, d, n);
-      bleEvent(EV_NAME);
+      taskENTER_CRITICAL(&bleMux);
+      memset(newName, 0, sizeof(newName));
+      memcpy(newName, d, n);
+      bleEvents |= EV_NAME;
+      taskEXIT_CRITICAL(&bleMux);
     } else if (c == friendsChr && parseFriends(d, n, parsed)) {
-      memcpy(friends, parsed, sizeof(friends));
-      bleEvent(EV_FRIENDS);
+      taskENTER_CRITICAL(&bleMux);
+      memcpy(newFriends, parsed, sizeof(newFriends));
+      bleEvents |= EV_FRIENDS;
+      taskEXIT_CRITICAL(&bleMux);
+    } else if (c == colorChr && n == 3) {
+      taskENTER_CRITICAL(&bleMux);
+      newColor = (uint32_t)d[0] << 16 | d[1] << 8 | d[2];
+      bleEvents |= EV_COLOR;
+      taskEXIT_CRITICAL(&bleMux);
+    } else if (c == secretChr && n == SECRET_LEN) {
+      taskENTER_CRITICAL(&bleMux);
+      memcpy(newSecret, d, n);
+      bleEvents |= EV_SECRET;
+      taskEXIT_CRITICAL(&bleMux);
+    } else if (c == lockChr && n == 4 + LOCK_TAG_LEN && isxdigit(d[0]) && isxdigit(d[1]) && isxdigit(d[2]) &&
+               isxdigit(d[3])) {
+      taskENTER_CRITICAL(&bleMux);
+      memset(&newLock, 0, sizeof(newLock));
+      for (int k = 0; k < 4; k++) newLock.id[k] = toupper(d[k]);
+      memcpy(newLock.tag, d + 4, LOCK_TAG_LEN);
+      bleEvents |= EV_LOCK;
+      taskEXIT_CRITICAL(&bleMux);
     } else if (c == presetsChr && parsePresets(d, n, parsedPresets, presetCount)) {
       taskENTER_CRITICAL(&bleMux);  // loop() draws and sends presets, so it swaps them in itself
       memcpy(newPresets, parsedPresets, sizeof(newPresets));
@@ -961,7 +1173,11 @@ void initBle() {
   nameChr = svc->createCharacteristic(NAME_CHR, R | W, NAME_LEN);
   friendsChr = svc->createCharacteristic(FRIENDS_CHR, R | W, MAX_FRIENDS * (6 + NAME_LEN));
   presetsChr = svc->createCharacteristic(PRESETS_CHR, R | W, MAX_PRESETS * (PRESET_LEN + 1));
-  for (auto c : {unlockChr, groupChr, nameChr, friendsChr, presetsChr}) c->setCallbacks(&setupCallbacks);
+  colorChr = svc->createCharacteristic(COLOR_CHR, R | W, 3);
+  secretChr = svc->createCharacteristic(SECRET_CHR, W, SECRET_LEN);
+  lockChr = svc->createCharacteristic(LOCK_CHR, W, 4 + LOCK_TAG_LEN);
+  for (auto c : {unlockChr, groupChr, nameChr, friendsChr, presetsChr, colorChr, secretChr, lockChr})
+    c->setCallbacks(&setupCallbacks);
   bleServer->start();
   // Phones and Macs cache the characteristics of a board they paired with. When this firmware changes them, tell
   // paired clients once: the indication is kept for each of them and sent when it connects again.
@@ -981,7 +1197,7 @@ void deinitBle() {
   if (!bleUp) return;
   NimBLEDevice::deinit(true);   // stops the host, disables + deinits the controller, deletes server/services
   bleServer = nullptr;
-  unlockChr = groupChr = nameChr = friendsChr = presetsChr = nullptr;
+  unlockChr = groupChr = nameChr = friendsChr = presetsChr = colorChr = secretChr = lockChr = nullptr;
   bleUp = false;
   bleDeinitAt = 0;
   Serial.printf("# ble: off\n");
@@ -1034,10 +1250,17 @@ void serviceSetup() {
   if (!setupOpen) return;
   uint16_t ev;
   uint8_t group[GID_LEN + 16];
+  Friend list[MAX_FRIENDS];
+  Lock lock;
   taskENTER_CRITICAL(&bleMux);
   ev = bleEvents;
   bleEvents = 0;
   memcpy(group, newGroup, sizeof(group));
+  memcpy(list, newFriends, sizeof(list));
+  lock = newLock;
+  if (ev & EV_NAME) memcpy(myName, newName, sizeof(myName));
+  if (ev & EV_COLOR) myColor = newColor;
+  if (ev & EV_SECRET) memcpy(secret, newSecret, sizeof(secret));
   if (ev & EV_PRESETS) {
     memcpy(presets, newPresets, sizeof(presets));
     numPresets = newPresetCount;
@@ -1048,10 +1271,30 @@ void serviceSetup() {
   if (ev & EV_WRONG) Serial.printf("SETUP wrong code\n");
   if (ev & EV_LOCKED) Serial.printf("SETUP locked\n");
   if (ev & EV_BAD) Serial.printf("SETUP bad value\n");
+  if (ev & EV_FOUND) {
+    lostMode = true;   // the Bluetooth task already opened it; setLost() does the rest
+    setLost(false);
+  }
   if (ev & EV_GROUP) setGroup(group);
-  // A write during the save sets the event again, so the next pass saves the newer value.
   if (ev & EV_NAME) prefs.putString("name", myName);
-  if (ev & EV_FRIENDS) prefs.putBytes("friends", friends, sizeof(friends));
+  if (ev & EV_COLOR) prefs.putUInt("color", myColor);
+  if (ev & EV_SECRET) {
+    prefs.putBytes("secret", secret, sizeof(secret));
+    haveSecret = true;
+  }
+  if (ev & EV_FRIENDS) {
+    taskENTER_CRITICAL(&bleMux);
+    members.replace(list);
+    taskEXIT_CRITICAL(&bleMux);
+    saveMembers();
+  }
+  if (ev & (EV_NAME | EV_COLOR)) soon(nextNameAt, 1000);
+  if ((ev & EV_LOCK) && strcmp(lock.id, myId) != 0) {
+    members.addLock(lock.id, lock.tag);
+    saveMembers();
+    const Lock *l = members.lockFor(lock.id);
+    if (!l->confirmed) soon(lockAt[l - members.locks], 100);   // now, and again each time we hear it
+  }
   if (ev & EV_PRESETS) {
     if (!numPresets) {
       defaultPresets();
@@ -1060,7 +1303,7 @@ void serviceSetup() {
       prefs.putBytes("presets", presets, sizeof(presets));
     }
   }
-  if (ev & (EV_NAME | EV_FRIENDS | EV_PRESETS)) {
+  if (ev & (EV_NAME | EV_COLOR | EV_FRIENDS | EV_PRESETS)) {
     printNames();
     drawScreen();
   }
@@ -1126,6 +1369,11 @@ void handleSerial(const String &line) {
   char from[5] = "";
   unsigned n = 0;
   int textAt = 0;
+  // A lost board tells a finder with a computer nothing, and can't be taken out of its group.
+  if (lostMode && !line.startsWith("SETUP ")) {
+    Serial.printf("ID %s\nLOST on\n", myId);
+    return;
+  }
   if (line == "INFO") {
     Serial.printf("ID %s\n", myId);
     // is the GNSS chip talking at all? 0 chars = no power or no UART; bad sentences = wrong baud rate
@@ -1435,7 +1683,7 @@ void core_begin() {
 
   uint64_t mac = ESP.getEfuseMac();
   snprintf(myId, sizeof(myId), "%02X%02X", (uint8_t)(mac >> 32), (uint8_t)(mac >> 40));
-  snprintf(bleName, sizeof(bleName), "Buddy-%s", myId);   // Bluetooth itself starts with the setup window
+  snprintf(bleName, sizeof(bleName), "Vindje-%s", myId);   // Bluetooth itself starts with the setup window
 
   loraSpi.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_CS);
   // 8 args: preamble 8, TCXO 1.8 V, useRegulatorLDO = false -> the SX1262's DC-DC regulator (RX ~4.6 mA
@@ -1463,12 +1711,18 @@ void core_begin() {
     useGroup(group, group + GID_LEN, false);
   else
     useGroup(DEMO_GID, DEMO_KEY, true);
-  printGroup();
   restoreState();
   prefs.getString("name", myName, sizeof(myName));
   prefs.getString("glabel", groupLabel, sizeof(groupLabel));
   prefs.getString("gpin", groupPin, sizeof(groupPin));
-  if (prefs.getBytesLength("friends") == sizeof(friends)) prefs.getBytes("friends", friends, sizeof(friends));
+  if (prefs.getBytesLength("friends") == sizeof(members.friends))
+    prefs.getBytes("friends", members.friends, sizeof(members.friends));
+  if (prefs.getBytesLength("locks") == sizeof(members.locks))
+    prefs.getBytes("locks", members.locks, sizeof(members.locks));
+  myColor = prefs.getUInt("color", 0);
+  haveSecret = prefs.getBytesLength("secret") == SECRET_LEN && prefs.getBytes("secret", secret, SECRET_LEN) == SECRET_LEN;
+  lostMode = prefs.getBool("lost", false);
+  nextNameAt = (millis() + random(3000, 6000)) | 1;
   defaultPresets();
   if (prefs.getBytesLength("presets") == sizeof(presets)) {
     prefs.getBytes("presets", presets, sizeof(presets));
@@ -1476,8 +1730,11 @@ void core_begin() {
     while (numPresets < MAX_PRESETS && presets[numPresets][0]) numPresets++;
     if (!numPresets) defaultPresets();
   }
-  printNames();
-  printLast();
+  if (!lostMode) {
+    printGroup();
+    printNames();
+    printLast();
+  }
   txCtr = txCtrEnd = prefs.getUInt("ctr", 0);  // the first transmit reserves the next block
 
   if (radioOk) {
@@ -1538,13 +1795,14 @@ void serviceLocation() {
   // Real positions also go out on the demo group, for testing. Its key is public: anyone can read them there.
   if (own && (int32_t)(millis() - nextPosAt) >= 0) {
     char pkt[48];
-    int k = snprintf(pkt, sizeof(pkt), "P %s %.6f %.6f", myId, lat, lon);
+    int k = snprintf(pkt, sizeof(pkt), "P %s %.6f %.6f%s", myId, lat, lon, lostMode ? " L" : "");
     if (k > 0) transmit(pkt, (size_t)k);
     nextPosAt = millis() + posInterval() + random(0, 3000);   // 15 s moving, 40/55 s standing still
   }
 
   if ((int32_t)(millis() - nextReportAt) < 0) return;
   nextReportAt = millis() + REPORT_EVERY_MS;
+  if (lostMode) return;
   Serial.printf("GPS %d %lu %.6f %.6f %.1f %.0f %.1f\n", own, gps.satellites.isValid() ? gps.satellites.value() : 0,
                 own ? lat : 0, own ? lon : 0, own == 1 ? gps.speed.kmph() : 0, own == 1 ? gps.course.deg() : 0,
                 gps.hdop.isValid() ? gps.hdop.hdop() : 0);
@@ -1586,6 +1844,7 @@ void core_loop() {
   serviceGnssPower();
   serviceLocation();
   serviceOutbox();
+  serviceMembers();
   serviceSetup();
   serviceBle();
   const uint32_t saveAge = millis() - savedAt;
@@ -1638,8 +1897,30 @@ void core_set_name(const char *name) {
   if (strcmp(clean, myName) == 0) return;
   strcpy(myName, clean);
   prefs.putString("name", myName);
+  soon(nextNameAt, 1000);
   printNames();
   drawScreen();
+}
+
+uint32_t core_color() { return myColor; }
+
+void core_set_color(uint32_t rgb) {
+  if (rgb == myColor) return;
+  myColor = rgb;
+  prefs.putUInt("color", myColor);
+  soon(nextNameAt, 1000);
+  drawScreen();
+}
+
+bool core_is_lost() { return lostMode; }
+
+bool core_take_lost_news(char name[CORE_NAME_LEN + 1], bool *found) {
+  if (!lostNewsId[0]) return false;
+  strncpy(name, nameOf(lostNewsId), CORE_NAME_LEN);
+  name[CORE_NAME_LEN] = 0;
+  *found = lostNewsFound;
+  lostNewsId[0] = 0;
+  return true;
 }
 
 bool core_demo_group() { return demoGroup; }
@@ -1682,28 +1963,35 @@ void core_group_create(const char *name, char pin_out[CORE_PIN_LEN + 1]) {
 
 void core_group_leave() { setGroup(nullptr); }
 
+static const Friend *friendAt(int i) {
+  for (auto &f : members.friends)
+    if (f.id[0] && i-- == 0) return &f;
+  return nullptr;
+}
+
 int core_friend_count() {
   int n = 0;
-  for (auto &f : friends)
-    if (f.id[0]) n++;
+  while (friendAt(n)) n++;
   return n;
 }
 
-const char *core_friend_name(int i) {
-  for (auto &f : friends)
-    if (f.id[0] && i-- == 0) return f.name;
-  return "";
+const char *core_friend_name(int i) { return friendAt(i) ? friendAt(i)->name : ""; }
+const char *core_friend_id(int i) { return friendAt(i) ? friendAt(i)->id : ""; }
+
+uint32_t core_friend_color(const char *id) {
+  const Friend *f = members.find(id);
+  return f ? f->color : 0;
 }
 
-const char *core_friend_id(int i) {
-  for (auto &f : friends)
-    if (f.id[0] && i-- == 0) return f.id;
-  return "";
+bool core_friend_lost(const char *id) {
+  const Friend *f = members.find(id);
+  return f && f->lost;
 }
 
 const char *core_name_of(const char *id) { return nameOf(id); }
 
 int core_peers(CorePeer *out, int max) {
+  if (lostMode) return 0;   // a finder sees nobody
   double lat, lon;
   int own = ownPos(lat, lon);
   int n = 0;
@@ -1880,6 +2168,12 @@ bool core_light_sleep_begin(uint32_t *max_ms) {
     if (p.active && !clipTo(max_ms, p.nextAt, now)) return false;          // retry/first send due
   double la, lo;
   if (ownPos(la, lo) && !clipTo(max_ms, nextPosAt, now)) return false;    // position due
+  if (!demoGroup) {
+    if (!clipTo(max_ms, nextNameAt, now)) return false;                     // name, lock request or answer due
+    for (uint32_t at : lockAt)
+      if (at && !clipTo(max_ms, at, now)) return false;
+    if (voidAt && !clipTo(max_ms, voidAt, now)) return false;
+  }
   if (gnssPhase == GNSS_OFF && power_gps_policy() == GpsPolicy::DUTY && !clipTo(max_ms, gnssOffUntil, now))
     return false;                                                           // GNSS search due
   if ((peersDirty || sendersDirty) && !clipTo(max_ms, savedAt + SAVE_EVERY_MS, now)) return false;

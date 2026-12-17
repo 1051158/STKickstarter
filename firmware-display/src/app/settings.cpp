@@ -8,7 +8,10 @@ String   userName  = "";
 uint32_t userColor = DEFAULT_COLOR;
 bool     onboarded = false;
 
-void settings_sync() { userName = core_name(); }
+void settings_sync() {
+  userName = core_name();
+  if (core_color()) userColor = core_color();   // picked in the phone app
+}
 
 void settings_set_name(const char *name) {
   core_set_name(name);
@@ -21,6 +24,7 @@ void settings_load() {
   userColor = p.getUInt("color", DEFAULT_COLOR);
   onboarded = p.getBool("onboarded", false);
   p.end();
+  if (!core_color()) core_set_color(userColor);   // from before the core kept the colour
   settings_sync();
   if (userName.length()) onboarded = true;  // named by the phone app: no need to onboard again
   Serial.printf("# settings: name='%s' color=#%06lx onboarded=%d\n", userName.c_str(), (unsigned long)userColor,
@@ -30,9 +34,9 @@ void settings_load() {
 void settings_save() {
   Preferences p;
   p.begin(NS, false);
-  p.putUInt("color", userColor);
   p.putBool("onboarded", onboarded);
   p.end();
+  core_set_color(userColor);   // kept in the core: friends see it too
 }
 
 void settings_reset() {
@@ -41,6 +45,7 @@ void settings_reset() {
   p.clear();
   p.end();
   userColor = DEFAULT_COLOR;
+  core_set_color(userColor);
   onboarded = false;
 }
 
@@ -80,8 +85,8 @@ static void collect_members() {
     members[member_n++][CORE_NAME_LEN] = 0;
   };
   for (int i = 0; i < core_friend_count(); i++) add(core_friend_name(i));
-  CorePeer peers[8];
-  int n = core_peers(peers, 8);
+  CorePeer peers[CORE_MAX_FRIENDS];
+  int n = core_peers(peers, CORE_MAX_FRIENDS);
   for (int i = 0; i < n; i++) add(peers[i].name);
 }
 

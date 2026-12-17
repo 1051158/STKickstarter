@@ -25,6 +25,9 @@ static const char *const DEFAULTS[] = {"Waar ben je?", "Kom naar mij", "Wacht op
 static const char *const FAKE[] = {"Alen", "Karel", "Jan Rechter", "Sanne"};
 #define FAKE_N 4
 
+static uint32_t my_color = 0;
+static bool lost = false;      // serial "LOST on|off", to see the locked screen
+
 static Preferences prefs;
 static void bump() { rev++; }
 
@@ -37,7 +40,7 @@ static void default_presets() {
 void core_begin() {
   uint64_t mac = ESP.getEfuseMac();
   snprintf(my_id, sizeof(my_id), "%02X%02X", (uint8_t)(mac >> 32), (uint8_t)(mac >> 40));
-  snprintf(ble_name, sizeof(ble_name), "Buddy-%s", my_id);
+  snprintf(ble_name, sizeof(ble_name), "Vindje-%s", my_id);
   prefs.begin("lora");
   prefs.getString("name", my_name, sizeof(my_name));
   prefs.getString("glabel", g_label, sizeof(g_label));
@@ -59,7 +62,10 @@ void core_loop() {
     char c = Serial.read();
     if (c == '\n') {
       serial_line.trim();
-      if (serial_line.length() && !core_serial_extra(serial_line.c_str()))
+      if (serial_line.startsWith("LOST ")) {
+        lost = serial_line == "LOST on";
+        bump();
+      } else if (serial_line.length() && !core_serial_extra(serial_line.c_str()))
         Serial.printf("ERR unknown command\n");
       serial_line = "";
     } else if (serial_line.length() < 96) {
@@ -94,6 +100,16 @@ void core_set_name(const char *name) {
   prefs.putString("name", my_name);
   bump();
 }
+
+uint32_t core_color() { return my_color; }
+void core_set_color(uint32_t rgb) {
+  my_color = rgb;
+  bump();
+}
+bool core_is_lost() { return lost; }
+bool core_take_lost_news(char *, bool *) { return false; }
+uint32_t core_friend_color(const char *) { return 0; }
+bool core_friend_lost(const char *id) { return strcmp(id, "0A11") == 0; }   // Karel
 
 bool core_demo_group() { return demo; }
 void core_group_id_hex(char out[9]) { snprintf(out, 9, "%02X%02X%02X%02X", gid[0], gid[1], gid[2], gid[3]); }

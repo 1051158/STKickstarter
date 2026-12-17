@@ -100,7 +100,7 @@ static uint32_t compute_canvas_sig() {
     mix((uint32_t)(int32_t)lroundf(x));
     mix((uint32_t)(int32_t)lroundf(y));
     mix((uint32_t)people[i].color);
-    mix((uint32_t)((stale ? 1u : 0u) | (is_sel ? 2u : 0u)));
+    mix((uint32_t)((stale ? 1u : 0u) | (is_sel ? 2u : 0u) | (people[i].lost ? 4u : 0u)));
   }
   return h;
 }
@@ -169,6 +169,7 @@ static void draw(lv_event_t *e) {
     const bool stale = people[i].peer.age_s < 0 || people[i].peer.age_s > 120;
     circle(layer, x, y, 4.5f, c, stale ? 25 : 70, 5);
     circle(layer, x, y, 2, c, stale ? 110 : LV_OPA_COVER, 2);
+    if (people[i].lost) circle(layer, x, y, 8, lv_color_hex(th::HELP), LV_OPA_COVER, 2);   // kwijt
     if (strcmp(people[i].id, sel) == 0) circle(layer, x, y, 6, lv_color_white(), 200, 1);
   }
 }
@@ -188,10 +189,11 @@ static void update_pill() {
       sel = people[i];
       found = true;
     }
-  char sig[48], dist[12] = "";
+  char sig[48], dist[12] = "", name[CORE_NAME_LEN + 5];
   if (found) {
     format_distance(sel, dist, sizeof(dist));
-    snprintf(sig, sizeof(sig), "%s|%s", sel.id, dist);
+    snprintf(name, sizeof(name), "%s%s", sel.lost ? LV_SYMBOL_WARNING " " : "", sel.name);
+    snprintf(sig, sizeof(sig), "%s|%s|%s", sel.id, name, dist);
   } else {
     snprintf(sig, sizeof(sig), "-%d%d", gps.fix, people_n);
   }
@@ -199,7 +201,7 @@ static void update_pill() {
   strcpy(pill_sig, sig);
   lv_obj_clean(pill_box);
   if (found) {
-    th_pill(pill_box, 0, 0, 95, sel.color, sel.name, dist);   // "Rectangle 7" 95 x 19
+    th_pill(pill_box, 0, 0, 95, sel.color, name, dist);   // "Rectangle 7" 95 x 19
     return;
   }
   const char *hint = !gps.fix ? "Wachten op GPS..." : people_n ? "Tik op een stip" : "Nog niemand gezien";

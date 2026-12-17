@@ -20,6 +20,7 @@
 #define CORE_PRESET_LEN  26
 #define CORE_MAX_TEXT   180
 #define CORE_PIN_LEN      7   // "RVV-MVG"
+#define CORE_MAX_FRIENDS  9   // a group has at most 10 people
 
 void     core_begin();          // after Serial.begin()
 /* Serial commands the core doesn't know are offered here first (hal/heading:
@@ -30,9 +31,18 @@ uint32_t core_revision();
 
 /* ---- this board ---- */
 const char *core_id();                        // "0E58", from the chip
-const char *core_ble_name();                  // "Buddy-0E58"
+const char *core_ble_name();                  // "Vindje-0E58"
 const char *core_name();                      // "" until set
 void        core_set_name(const char *name);  // also what the app writes over Bluetooth
+
+uint32_t    core_color();                     // your colour 0xRRGGBB, 0 until set; friends see it too
+void        core_set_color(uint32_t rgb);
+
+/* ---- lost mode ----
+ * Your phone marks this board as lost, a friend's board passes it on over the radio. The board then shows nothing
+ * but "kwijt" and keeps sending its position. Only your phone unlocks it. */
+bool core_is_lost();
+bool core_take_lost_news(char name[CORE_NAME_LEN + 1], bool *found);  // true once when a friend's board is lost/found
 
 /* ---- group ---- */
 bool        core_demo_group();                // true until a real group is set
@@ -45,11 +55,13 @@ void        core_group_join(const char *name, const char *pin);
 void        core_group_create(const char *name, char pin_out[CORE_PIN_LEN + 1]);
 void        core_group_leave();               // back to the demo group
 
-/* Friends: names the app gave to other boards' IDs */
+/* Friends: names from the app and from the other boards themselves */
 int         core_friend_count();
 const char *core_friend_name(int i);
 const char *core_friend_id(int i);         // board ID ("0E58") of friend i
 const char *core_name_of(const char *id);     // friend name, or the ID itself
+uint32_t    core_friend_color(const char *id);   // the colour they picked, 0 if not heard yet
+bool        core_friend_lost(const char *id);    // marked as lost by its owner
 
 /* ---- other boards: positions ---- */
 struct CorePeer {

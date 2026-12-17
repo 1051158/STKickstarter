@@ -25,6 +25,7 @@ FRIENDS = "424f0005-ceeb-4013-a183-aeb2de5dbed2"
 PRESETS = "424f0006-ceeb-4013-a183-aeb2de5dbed2"
 DEFAULT_PRESETS = ["Waar ben je?", "Kom naar mij", "Wacht op mij", "Alles goed", "Bij de bar", "Ga naar huis"]
 DEMO = bytes.fromhex("DE300001") + b"Kickstarter demo"  # the built-in demo group: ID and key
+PREFIXES = ("Buddy-", "Vindje-")  # ../firmware and ../firmware-display
 T0 = time.time()
 
 
@@ -145,12 +146,14 @@ class Board:
         return m.group(1) if m else None
 
     async def connect(self):
-        found = await BleakScanner.find_device_by_name(f"Buddy-{self.id}", timeout=15)
+        names = [p + self.id for p in PREFIXES]
+        found = await BleakScanner.find_device_by_filter(
+            lambda dev, adv: (adv.local_name or dev.name) in names, timeout=15)
         if not found:
             return None
         client = BleakClient(found)
         await client.connect()
-        say(f"{self.name} ~ connected over Bluetooth to Buddy-{self.id}")
+        say(f"{self.name} ~ connected over Bluetooth to {found.name}")
         return client
 
 
@@ -163,10 +166,10 @@ def check(name, ok, detail=""):
 
 
 async def advertised(boards, seconds=6):
-    """Names of the boards' Buddy-<ID> adverts heard in a scan."""
+    """IDs of the boards heard in a scan."""
     devices = await BleakScanner.discover(timeout=seconds, return_adv=True)
     names = {adv.local_name or dev.name for dev, adv in devices.values()}
-    return [f"Buddy-{b.id}" for b in boards if f"Buddy-{b.id}" in names]
+    return [b.id for b in boards if any(p + b.id in names for p in PREFIXES)]
 
 
 async def write(board, client, uuid, value, label):
@@ -236,7 +239,7 @@ async def main():
         code = await a.open_setup()
         heard = await advertised([a])
         client = await a.connect()
-        check("b. setup open: A advertises as Buddy-<ID>", heard == [f"Buddy-{a.id}"] and bool(client), f"heard {heard}")
+        check("b. setup open: A advertises with its ID", heard == [a.id] and bool(client), f"heard {heard}")
         wrong = f"{(int(code) + 1) % 1000000:06d}"
         since = a.mark()
         await write(a, client, UNLOCK, wrong.encode(), f"wrong code {wrong}")

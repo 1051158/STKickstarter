@@ -25,7 +25,8 @@ static void show_pill() {
   lv_obj_clean(pill_box);
   for (int i = 0; i < people_n; i++)
     if (strcmp(people[i].id, ui_selected()) == 0) {
-      lv_obj_t *p = th_pill(pill_box, 0, 0, 95, people[i].color, people[i].name, LV_SYMBOL_RIGHT);
+      lv_obj_t *p = th_pill(pill_box, 0, 0, 95, people[i].color, people[i].name,
+                            people[i].lost ? "kwijt" : LV_SYMBOL_RIGHT);
       lv_obj_remove_flag(p, LV_OBJ_FLAG_CLICKABLE);
       return;
     }
@@ -70,6 +71,7 @@ void screen_contacten(lv_obj_t *c) {
 
   for (int i = 0; i < people_n && i < SLOT_N; i++) {
     lv_obj_t *a = th_avatar(c, SLOTS[i][0], SLOTS[i][1], SLOTS[i][2], people[i].color, people[i].name);
+    if (people[i].lost) lv_obj_set_style_border_color(a, lv_color_hex(th::HELP), 0);
     ui_clickable(a, pick, (void *)(intptr_t)i);
   }
 

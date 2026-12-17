@@ -48,6 +48,8 @@ enum class Icon : uint8_t { People, Chat, Pencil };
 lv_obj_t *ui_plain(lv_obj_t *parent);  // style-less, not clickable, not scrollable
 lv_obj_t *ui_label(lv_obj_t *parent, const char *txt, const lv_font_t *font,
                    lv_color_t color = lv_color_white(), lv_opa_t opa = LV_OPA_COVER);
+lv_obj_t *ui_centred(lv_obj_t *parent, const char *txt, const lv_font_t *font, uint32_t color,
+                     int32_t y);       // wrapped, 112 px wide, centred on the screen
 void      ui_clickable(lv_obj_t *obj, lv_event_cb_t cb, void *user_data);
 lv_obj_t *ui_box(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t bg,
                  int32_t radius, uint32_t edge = 0, bool has_edge = false);
