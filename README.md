@@ -5,9 +5,16 @@
 Design files live in [`assets/`](assets/):
 
 - [`assets/figma/`](assets/figma/) has Figma files and exported images.
-- [`assets/3d/`](assets/3d/) has 3D models.
+- [`assets/3d/`](assets/3d/) has 3D models. The pendant case is in [`assets/3d/enclosure/`](assets/3d/enclosure/), with STL files to print.
 
 We work on the designs together in the [Figma file](https://www.figma.com/design/ZTAxM9YLRO8PUJfTeC3x9O/SH-KickStarter?node-id=0-1). See [`assets/README.md`](assets/README.md) before you add files.
+
+## Hardware
+
+- [`hardware/carrier-pcb/`](hardware/carrier-pcb/) has the KiCad project and production files of the carrier board. Read its README before you order.
+- [`docs/drawings/pdf/`](docs/drawings/pdf/) has the dimensioned drawings of the case, the board document and the A3 wiring poster (in Dutch). `docs/drawings/build.sh` rebuilds them.
+
+[`CHANGELOG.md`](CHANGELOG.md) lists what changed.
 
 ## App
 
