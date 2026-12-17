@@ -1,31 +1,83 @@
 {
   "expo": {
-    "name": "STKickstarter",
+    "name": "Vindje",
     "slug": "stkickstarter",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "dark",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": false,
+      "bundleIdentifier": "nl.vindje.app",
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false
+      }
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#160C5C",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
-      "predictiveBackGestureEnabled": false
-    },
-    "web": {
-      "favicon": "./assets/favicon.png"
+      "predictiveBackGestureEnabled": false,
+      "package": "nl.vindje.app"
     },
     "owner": "aleniriskic",
     "extra": {
       "eas": {
         "projectId": "d9ad2996-c9d0-4ac4-a042-a93d5f7514d8"
       }
+    },
+    "plugins": [
+      "expo-router",
+      "expo-status-bar",
+      [
+        "expo-localization",
+        {
+          "supportedLocales": [
+            "nl",
+            "en"
+          ]
+        }
+      ],
+      [
+        "expo-secure-store",
+        {
+          "faceIDPermission": false
+        }
+      ],
+      "expo-sqlite",
+      [
+        "react-native-ble-manager",
+        {
+          "neverForLocation": true,
+          "isBleRequired": true,
+          "bluetoothAlwaysPermission": "Vindje gebruikt Bluetooth om je Vindje te koppelen."
+        }
+      ],
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 160,
+          "backgroundColor": "#070939"
+        }
+      ],
+      "expo-font"
+    ],
+    "scheme": "vindje",
+    "backgroundColor": "#070939",
+    "platforms": [
+      "ios",
+      "android"
+    ],
+    "experiments": {
+      "typedRoutes": true
+    },
+    "locales": {
+      "nl": "./languages/nl.json",
+      "en": "./languages/en.json"
     }
   }
 }

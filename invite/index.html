@@ -1,0 +1,66 @@
+<!doctype html>
+<!-- Page behind an invite link: <this page>#name=...&pin=... The part behind the # stays on the phone. -->
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<meta property="og:title" content="Doe mee met mijn groep op Vindje">
+<meta property="og:description" content="Vind je vrienden terug op een festival, zonder internet.">
+<title>Vindje</title>
+<style>
+  :root { --text: #fff; --dim: #b8b8cc; --glass: rgba(251, 252, 253, .16); --border: rgba(255, 255, 255, .2) }
+  * { box-sizing: border-box; margin: 0 }
+  body {
+    min-height: 100dvh; padding: 32px 16px; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 32px; text-align: center; color: var(--text); font: 16px/1.4 system-ui, sans-serif;
+    background:
+      radial-gradient(70% 35% at 0% 38%, rgba(30, 60, 230, .9), transparent),
+      radial-gradient(60% 35% at 100% 42%, rgba(115, 8, 200, .9), transparent),
+      linear-gradient(#160c5c, #2a2590 45%, #0b0a4c 78%, #070939);
+  }
+  h1 { font-size: 36px; font-weight: 400; line-height: 1.2; overflow-wrap: anywhere; max-width: 360px }
+  p { color: var(--dim); max-width: 320px }
+  a, dl { background: var(--glass); border: 1px solid var(--border) }
+  a { padding: 18px 32px; border-radius: 32px; color: inherit; font-weight: 600; text-decoration: none }
+  a:focus-visible { outline: 2px solid var(--text); outline-offset: 2px }
+  dl { width: min(320px, 100%); padding: 20px; border-radius: 24px; text-align: left; overflow-wrap: anywhere }
+  dt { color: var(--dim); font-size: 13px }
+  dd { font-size: 22px }
+  dd + dt { margin-top: 12px }
+  [hidden] { display: none }
+</style>
+</head>
+<body>
+<h1 id="title"></h1>
+<p id="intro"></p>
+<a id="open"></a>
+<dl id="manual"><dt id="nameLabel"></dt><dd id="name"></dd><dt id="pinLabel"></dt><dd id="pin"></dd></dl>
+<p id="help"></p>
+<script>
+  const nl = navigator.language.startsWith('nl');
+  const q = new URLSearchParams(location.hash.slice(1));
+  const name = (q.get('name') || '').slice(0, 40), pin = q.get('pin') || '';
+  const good = name && /^\d{6}$/.test(pin);
+  const set = (id, text) => { document.getElementById(id).textContent = text; };
+  document.documentElement.lang = nl ? 'nl' : 'en';
+  set('open', nl ? 'Open in de app' : 'Open in the app');
+  set('nameLabel', nl ? 'Naam van de groep' : 'Group name');
+  set('pinLabel', nl ? 'Pincode' : 'PIN');
+  if (good) {
+    set('title', nl ? `Doe mee met ${name}` : `Join ${name}`);
+    set('intro', nl ? 'Je bent uitgenodigd voor deze groep op Vindje.' : 'You are invited to this group on Vindje.');
+    set('name', name);
+    set('pin', pin);
+    set('help', nl ? 'Opent de app niet? Kies in de app Groep en typ deze naam en pincode.' : "App doesn't open? Choose Group in the app and type this name and PIN.");
+    document.getElementById('open').href = `vindje://join?name=${encodeURIComponent(name)}&pin=${pin}`;
+  } else {
+    set('title', 'Vindje');
+    set('intro', nl ? 'Deze link klopt niet. Vraag om een nieuwe.' : 'This link is not right. Ask for a new one.');
+    document.getElementById('open').hidden = document.getElementById('manual').hidden = true;
+  }
+</script>
+</body>
+</html>

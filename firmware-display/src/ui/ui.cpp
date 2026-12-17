@@ -247,7 +247,7 @@ static void core_watch(lv_timer_t *) {
     bool found;
     if (core_take_lost_news(who, &found)) {
       char buf[48];
-      snprintf(buf, sizeof(buf), found ? "De Vindje van %s is terug" : "De Vindje van %s is kwijt", who);
+      snprintf(buf, sizeof(buf), found ? "Het Vindje van %s is terug" : "Het Vindje van %s is kwijt", who);
       ui_toast(buf, 4000);
     }
 
