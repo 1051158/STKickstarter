@@ -1,4 +1,6 @@
-# STKickstarter
+# Vindje
+
+A small device that helps you find your friends at a festival, without internet. It works with LoRa, GPS and a touch screen. An app for iPhone and Android sets it up. This repo was called STKickstarter before the product had a name.
 
 ## Assets
 
@@ -14,11 +16,11 @@ We work on the designs together in the [Figma file](https://www.figma.com/design
 - [`hardware/carrier-pcb/`](hardware/carrier-pcb/) has the KiCad project and production files of the carrier board. Read its README before you order.
 - [`docs/drawings/pdf/`](docs/drawings/pdf/) has the dimensioned drawings of the case, the board document and the A3 wiring poster (in Dutch). `docs/drawings/build.sh` rebuilds them.
 
-[`CHANGELOG.md`](CHANGELOG.md) lists what changed.
+[`CHANGELOG.md`](CHANGELOG.md) lists what changed. [`docs/decisions.md`](docs/decisions.md) lists what we decided and why.
 
 ## App
 
-The web app lives in [`frontend/`](frontend/). It's an Expo (React Native) app that we only ship for the web. The backend is [Supabase](https://supabase.com), with the database schema in [`supabase/migrations/`](supabase/migrations/).
+The app lives in [`frontend/`](frontend/). It's an Expo (React Native) app for iPhone and Android, in Dutch and English. The backend is [Supabase](https://supabase.com), with the database schema in [`supabase/migrations/`](supabase/migrations/).
 
 You need Docker and [Supabase CLI](https://supabase.com/docs/guides/local-development/cli/getting-started) 3 or later for the local backend. Older versions fail on `[local_smtp]` in `supabase/config.toml`. From the repo root:
 
@@ -26,19 +28,41 @@ You need Docker and [Supabase CLI](https://supabase.com/docs/guides/local-develo
 supabase start
 ```
 
-This runs the backend on port 55321, so it doesn't clash with other local Supabase projects. Copy `frontend/.env.example` to `frontend/.env.local` and fill in the publishable key that `supabase status` prints. Then start the app:
+This runs the backend on port 55321, so it doesn't clash with other local Supabase projects. Copy `frontend/.env.example` to `frontend/.env.local` and fill in the publishable key that `supabase status` prints. Then build and start the app. It uses Bluetooth, so it doesn't run in Expo Go or in a browser:
 
 ```sh
 cd frontend
 npm install
-npm run web
+npx expo run:ios       # or run:android. Add --device for a real phone
 ```
 
-This opens http://localhost:8082. Saving a file updates the page without a full reload.
+After the first build `npx expo start` is enough, until a package with native code changes. A real phone can't reach `127.0.0.1`: use the IP address of your computer in `.env.local`. Simulators have no Bluetooth, so connecting a Vindje needs a real phone. Before you commit, run `npm run check`.
 
-### Live version
+| Where | What |
+|---|---|
+| `src/app/` | The screens (Expo Router) |
+| `src/components/` | Shared parts. `BoardLink.tsx` finds a Vindje and asks for its code |
+| `src/lib/ble.ts` | The Bluetooth protocol |
+| `src/lib/board.ts` | Writing your setup to your Vindje, and reporting it lost |
+| `src/lib/state.tsx` | Your name, group and Vindje. Kept on the phone, so the app opens without internet |
+| `src/lib/i18n.ts` | All texts, Dutch and English |
+| `languages/` | The Bluetooth question iOS asks, in both languages |
 
-The test version runs at https://stkickstarter.expo.app on EAS Hosting, against the hosted Supabase project `stkickstarter`. To publish a new version, run `npm run deploy` in `frontend/` (you need to be logged in with `npx eas-cli login`). New migrations are applied to the hosted database automatically when a PR that changes `supabase/migrations/` merges to `main` (the `Supabase migrations` workflow, which also runs the database tests on every PR that touches `supabase/`). Wait for that run to finish before deploying code that needs the new migrations. The workflow uses the `SUPABASE_ACCESS_TOKEN` repository secret.
+### Invite links
+
+[`invite/index.html`](invite/index.html) is the page behind an invite link. It shows the group and opens the app. The group name and PIN stand behind the `#`, so the server that hosts the page never sees them. The page is not online yet. When it is, put its address in `EXPO_PUBLIC_INVITE_PAGE` in `frontend/eas.json`. Until then the app shares a `vindje://` link, which chat apps don't make tappable, plus the name and PIN.
+
+### Builds
+
+`frontend/eas.json` has the settings for EAS Build. `npx eas-cli build --profile preview` makes a version for test users, `--profile production` one for the stores.
+
+### The website
+
+The old web app still runs at https://stkickstarter.expo.app, against the same database. It stays online until the app works. Its source is in commit [`a6458e0`](https://github.com/1051158/STKickstarter/tree/a6458e0/frontend). It can't connect to a Vindje with new firmware.
+
+### Database changes
+
+The hosted Supabase project is `stkickstarter`. New migrations are applied to the hosted database automatically when a PR that changes `supabase/migrations/` merges to `main` (the `Supabase migrations` workflow, which also runs the database tests on every PR that touches `supabase/`). Wait for that run to finish before you make a build with code that needs the new migrations. The workflow uses the `SUPABASE_ACCESS_TOKEN` repository secret.
 
 If the workflow fails, or to apply migrations by hand, run from the repo root:
 
