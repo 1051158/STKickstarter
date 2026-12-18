@@ -27,7 +27,7 @@ export default function Connect() {
 
   if (!room) {
     return (
-      <Screen>
+      <Screen key="none">
         <GlassCircle icon="people" />
         <Title subtitle={t.connect.noGroup}>{t.connect.title}</Title>
         <Button label={t.connect.toGroup} onPress={() => router.navigate('/group')} />
@@ -36,6 +36,7 @@ export default function Connect() {
   }
 
   if (board && !again && !(found && board.lost)) {
+    const fresh = done && !boardStale && !board.lost; // just connected, and nothing changed since
     const friends = members.filter((m) => m.user_id !== userId && m.device_id).length;
     const status = board.lost
       ? t.lost.active
@@ -45,13 +46,13 @@ export default function Connect() {
           : t.connect.otherGroup
         : t.connect.upToDate;
     return (
-      <Screen>
-        <GlassCircle icon="checkmark" />
-        <Title subtitle={done ? t.connect.doneSubtitle(board.deviceId) : undefined}>
-          {done ? t.connect.done : t.connect.yours}
+      <Screen key="mine">
+        <GlassCircle icon={boardStale || board.lost ? 'radio' : 'checkmark'} />
+        <Title subtitle={fresh ? t.connect.doneSubtitle(board.deviceId) : undefined}>
+          {fresh ? t.connect.done : t.connect.yours}
         </Title>
         <Card label={`Vindje-${board.deviceId}`}>
-          <Body>{done ? t.connect.friends(friends) : status}</Body>
+          <Body>{fresh ? t.connect.friends(friends) : status}</Body>
         </Card>
         <Button
           label={t.connect.again}
@@ -65,7 +66,7 @@ export default function Connect() {
   }
 
   return (
-    <Screen>
+    <Screen key="link">
       <BoardLink
         icon="radio"
         title={t.connect.title}

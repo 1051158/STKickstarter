@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Keyboard } from 'react-native';
 import { t } from '../lib/i18n';
 import { errorText, useApp } from '../lib/state';
 import { createRoom, joinRoom } from '../lib/supabase';
@@ -17,6 +18,7 @@ export default function JoinGroup() {
 
   async function submit() {
     if (!profile) return;
+    Keyboard.dismiss(); // or it covers the answer
     setLoading(true);
     setError(null);
     try {

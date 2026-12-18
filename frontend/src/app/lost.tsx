@@ -14,7 +14,7 @@ export default function Lost() {
 
   if (!board || !board.canBeLost) {
     return (
-      <Screen>
+      <Screen key="none">
         <GlassCircle icon="locate" />
         <Title subtitle={board ? t.lost.tooOld : t.lost.noBoard}>{t.lost.title}</Title>
       </Screen>
@@ -28,7 +28,7 @@ export default function Lost() {
       setRelay(false);
     };
     return (
-      <Screen>
+      <Screen key="relay">
         <BoardLink icon="people" title={t.lost.relayTitle} subtitle={t.lost.relay} skip={board.deviceId} onUnlocked={pass} />
       </Screen>
     );
@@ -36,7 +36,7 @@ export default function Lost() {
 
   if (board.lost) {
     return (
-      <Screen>
+      <Screen key="lost">
         <GlassCircle icon={sentTo ? 'checkmark' : 'locate'} />
         <Title subtitle={sentTo ? t.lost.sent(sentTo) : t.lost.active}>{sentTo ? t.lost.sentTitle : t.lost.title}</Title>
         <Button label={t.lost.found} onPress={() => router.dismissTo({ pathname: '/connect', params: { found: '1' } })} />
@@ -46,7 +46,7 @@ export default function Lost() {
   }
 
   return (
-    <Screen>
+    <Screen key="start">
       <GlassCircle icon="locate" />
       <Title subtitle={t.lost.intro}>{t.lost.title}</Title>
       <Hint>{t.lost.how}</Hint>

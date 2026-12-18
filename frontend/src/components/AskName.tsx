@@ -11,7 +11,7 @@ export default function AskName() {
   const submit = () => valid && setProfile(newProfile(name.trim()));
 
   return (
-    <Screen centered>
+    <Screen>
       <Title subtitle={t.welcome.subtitle}>{t.welcome.title}</Title>
       <Field
         label={t.welcome.name}

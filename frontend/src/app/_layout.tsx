@@ -1,5 +1,6 @@
-import { Stack } from 'expo-router';
+import { DarkTheme, Stack, ThemeProvider } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
+import AskName from '../components/AskName';
 import { t } from '../lib/i18n';
 import { StateProvider, useApp } from '../lib/state';
 import { colors } from '../theme';
@@ -15,27 +16,19 @@ export default function Layout() {
 
 function Screens() {
   const { profile } = useApp();
+  if (!profile) return <AskName />; // an invite link opens its screen after this
   return (
-    <Stack
-      screenOptions={{
-        title: '',
-        headerTransparent: true,
-        headerTintColor: colors.text,
-        headerBackTitle: t.back,
-        contentStyle: { backgroundColor: colors.background },
-      }}
-    >
-      <Stack.Protected guard={!profile}>
-        <Stack.Screen name="welcome" options={{ headerShown: false }} />
-      </Stack.Protected>
-      <Stack.Protected guard={!!profile}>
+    <ThemeProvider value={DarkTheme}>
+      <Stack
+        screenOptions={{
+          title: '',
+          headerTransparent: true,
+          headerBackTitle: t.back,
+          contentStyle: { backgroundColor: colors.background },
+        }}
+      >
         <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-        <Stack.Screen name="account" />
-        <Stack.Screen name="presets" />
-        <Stack.Screen name="manual" />
-        <Stack.Screen name="lost" />
-      </Stack.Protected>
-      <Stack.Screen name="join" />
-    </Stack>
+      </Stack>
+    </ThemeProvider>
   );
 }

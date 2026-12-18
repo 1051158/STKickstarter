@@ -1,7 +1,6 @@
 // Opened by an invite link: vindje://join?name=...&pin=...
 import { router, useLocalSearchParams } from 'expo-router';
 import { useState } from 'react';
-import AskName from '../components/AskName';
 import { Button, ErrorText, GlassCircle, Screen, Title } from '../components/ui';
 import { t } from '../lib/i18n';
 import { errorText, useApp } from '../lib/state';
@@ -13,12 +12,10 @@ export default function Join() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  if (!profile) return <AskName />;
-
   const toGroup = () => router.dismissTo('/group');
   if (!name || !/^\d{6}$/.test(pin ?? '')) {
     return (
-      <Screen centered>
+      <Screen>
         <Title subtitle={t.invite.bad}>{t.group.title}</Title>
         <Button label={t.connect.toGroup} onPress={toGroup} />
       </Screen>
@@ -44,7 +41,7 @@ export default function Join() {
   }
 
   return (
-    <Screen centered>
+    <Screen>
       <GlassCircle icon="people" />
       <Title subtitle={room && !member ? t.invite.switch(room.name) : t.invite.subtitle}>{t.invite.title(name)}</Title>
       <Button label={t.invite.join} onPress={join} disabled={loading} />

@@ -7,14 +7,14 @@ import { colors, font, gradients, layout, radius, size, space } from '../theme';
 
 export type IconName = ComponentProps<typeof Ionicons>['name'];
 
-export function Screen({ children, centered }: { children: ReactNode; centered?: boolean }) {
+export function Screen({ children }: { children: ReactNode }) {
   const insets = useSafeAreaInsets();
   // iOS adds the safe area, the header and the tab bar to a ScrollView by itself.
   const edges = Platform.OS === 'ios' ? null : { paddingTop: insets.top + space.contentTop, paddingBottom: insets.bottom + space.l };
   return (
     <ScrollView
       style={styles.page}
-      contentContainerStyle={[styles.column, edges, centered && styles.centered]}
+      contentContainerStyle={[styles.column, edges]}
       contentInsetAdjustmentBehavior="automatic"
       automaticallyAdjustKeyboardInsets
       keyboardShouldPersistTaps="handled"
@@ -69,6 +69,7 @@ export function Chip({ icon, label, onPress }: { icon: IconName; label: string; 
     <Pressable
       accessibilityRole="button"
       onPress={onPress}
+      accessibilityLabel={label}
       hitSlop={space.s}
       style={({ pressed }) => [styles.glass, styles.chip, pressed && styles.pressed]}
     >
@@ -87,6 +88,7 @@ export function Field({ label, style, ...props }: TextInputProps & { label: stri
       placeholderTextColor={colors.placeholder}
       selectionColor={colors.text}
       autoCorrect={false}
+      returnKeyType="done"
       {...props}
       style={[styles.glass, styles.input, focused && styles.inputFocused, style]}
       onFocus={() => setFocused(true)}
@@ -157,6 +159,7 @@ export function MenuRow({ icon, label, onPress }: { icon: IconName; label: strin
   return (
     <Pressable
       accessibilityRole="button"
+      accessibilityLabel={label}
       onPress={onPress}
       style={({ pressed }) => [styles.glass, styles.menuRow, pressed && styles.pressed]}
     >
@@ -188,7 +191,6 @@ const styles = StyleSheet.create({
     paddingBottom: space.l,
     gap: space.l,
   },
-  centered: { justifyContent: 'center' },
   fill: { flex: 1 },
   glass: {
     backgroundColor: colors.glass,

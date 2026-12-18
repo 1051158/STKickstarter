@@ -17,7 +17,7 @@ export default function Group() {
 
   if (!room) {
     return (
-      <Screen>
+      <Screen key="join">
         <JoinGroup />
         {board ? <Hint>{t.connect.noGroupLeft}</Hint> : null}
       </Screen>
@@ -35,7 +35,7 @@ export default function Group() {
     ]);
 
   return (
-    <Screen>
+    <Screen key="room">
       <Title>{room.name}</Title>
       {members.length < MAX_MEMBERS ? (
         <Button label={t.group.invite} onPress={() => shareInvite(room)} />
