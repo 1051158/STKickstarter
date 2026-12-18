@@ -68,7 +68,10 @@ void builtin_screen_loop() {
 
   canvas.setCursor(0, 44);
   canvas.setTextColor(ST77XX_CYAN);
-  if (!hasPeer) {
+  if (core_is_lost()) {
+    canvas.setTextSize(2);
+    canvas.print("KWIJT");
+  } else if (!hasPeer) {
     canvas.print("geen vriend gehoord");
   } else {
     canvas.print(p.name[0] ? p.name : p.id);

@@ -5,7 +5,7 @@ One firmware for the **Heltec Wireless Tracker** that combines:
 * the **LoRa firmware** from `../firmware` (chat, groups with AES-GCM encryption, GPS positions, find-me, preset messages, Bluetooth setup for the phone app, serial protocol for the Mac app), and
 * the **touch-screen UI** from the Figma page **"High fi display"** (the rectangular "Recthoekig scherm" frames) on the 1.8" **ZJY180-TV2.0** (ST7735 display + XPT2046 touch).
 
-The radio protocol, encryption, replay protection, Bluetooth setup (`Buddy-XXXX` + 6-digit code) and serial protocol are unchanged. Old boards running `../firmware`, the phone app (`frontend/lib/ble.ts`) and the Mac app keep working with it. The protocol is described in `../firmware/README.md`.
+The encryption, replay protection and serial protocol are those of `../firmware`, described in `../firmware/README.md`. Old boards running `../firmware` and the Mac app keep working with it. This firmware adds names, colours and lost mode, see [Names, colours and lost mode](#names-colours-and-lost-mode). Over Bluetooth it is called `Vindje-XXXX`, so the old website, which looks for `Buddy-XXXX`, can't find it. Use the app.
 
 | PlatformIO env | Board | What runs |
 |---|---|---|
@@ -67,10 +67,11 @@ Built from the Figma page **"High fi display"**, frames **"Recthoekig scherm"**.
 | Naam | 137:417 | "Geef je device een naam". Tap the field (keyboard), tap the avatar or pencil for Kleur, then **Klaar >**. Max 12 characters, same as the app. If the phone app sets a name, this screen is skipped. |
 | Kleur | 137:436 | "Kies een kleur". Tap or drag on the wheel, then **Bevestig**. The colour is read from the wheel's own pixels. |
 | Kompas | 137:459 / 137:517 | You in the middle, friends as coloured dots. Inner ring = 25 m, middle = 100 m, outer = 400 m, edge = 1.6 km+. Tap a dot to see the name and distance in the pill. **Hold anywhere** for find-me: your friends' lights flash. North-up when standing still. While walking, the top of the screen is where you walk. |
-| Contacten | 137:546 | Up to 10 friends around **Groep** (friends from the app + boards heard), each with a fixed colour from its board ID. Tap a friend: name in the pill. Tap the pill: Kompas with that friend picked. Tap **Groep**: the Groep screen. |
+| Contacten | 137:546 | Up to 10 friends around **Groep** (friends from the app + boards heard), each in the colour they picked (until that is heard: a fixed one from the board ID). A friend whose Vindje is lost has a red ring. Tap a friend: name in the pill. Tap the pill: Kompas with that friend picked. Tap **Groep**: the Groep screen. |
 | Berichten | 137:614 / 137:667 | Group chat: received messages in green on the left (with the sender), yours in purple on the right (… sending, ✓ delivered, ! not delivered). **Kies bericht** opens the "Kies een bericht" panel. **Tap** a preset to send it, **hold** it to edit it, or tap **+ Eigen bericht** to type one. The red **Ik heb hulp nodig** also makes your friends' lights flash. |
 | Groep | – | Not in Figma, same style. Join (group name + PIN) or **Nieuwe groep**, the PIN to share, **Groep verlaten**, **Mijn device** (to Naam), **Koppel telefoon**. |
-| Koppel telefoon | – | Not in Figma. Bluetooth pairing with the phone app: `Buddy-XXXX`, the 6-digit code and the time left. Same as holding **USER** for 3 s. |
+| Koppel telefoon | – | Not in Figma. Bluetooth pairing with the phone app: `Vindje-XXXX`, the 6-digit code and the time left. Same as holding **USER** for 3 s. |
+| Kwijt | – | Not in Figma. The only screen of a Vindje its owner marked as lost. **Van mij** opens Koppel telefoon for the owner's phone. |
 
 Incoming messages and "*naam* zoekt je!" pop up at the top of any screen.
 
@@ -86,9 +87,46 @@ LoRa only sends to the whole group, so Berichten is the group chat, like the "Be
 | Group only from app / serial `GROUP` | Also **Deelnemen / Nieuwe groep** on the screen. The group ID and key come from SHA-256 of `"STKickstarter group\n" + NAME IN CAPITALS + "\n" + PIN`, so every board that types the same name and PIN is in the same group. |
 | Name only from the app | Also on the Naam screen (stored in the same place) |
 
-A group set by the phone app and a group typed on the screen are different groups, even with the same name. To mix phones and typed groups, let the web app use the same SHA-256 formula.
+A group set by the phone app and a group typed on the screen are different groups, even with the same name. The app's groups have a random key, which is safer than one made from a short PIN. Typed groups are for boards without a phone, and their PIN (`RVV-MVG`) looks different from the app's on purpose.
 
 **Hold USER 10 s:** redo the touch calibration and reset your colour. Name, group, presets and the radio's frame counter stay. The counter must never go back, or other boards drop your messages as replays.
+
+## Names, colours and lost mode
+
+Boards tell each other who they are, so nobody has to connect a phone again when a friend joins or changes their name. These packets travel encrypted like all others. They aren't sent on the demo group, because anyone can read along there.
+
+| Packet | Meaning |
+|---|---|
+| `N <from> <RRGGBB> <flag> <name>` | Who I am. Flag `L`: I am lost. `?`: please tell me who you are too. `-`: nothing special. Sent after a change, after a start, when someone asks, and every 5 minutes |
+| `K <from> <board> <tag>` | That board is lost, it has to lock itself. The tag is 16 hex characters |
+| `X <from> <tag>` | Answer of a board to a `K` that is not valid any more, so the others drop the request |
+| `P <from> <lat> <lon> L` | A position as before, with ` L` behind it when the board is lost |
+
+How lost mode works:
+
+1. At setup the phone gives the board a random secret of 16 bytes and keeps a copy.
+2. You mark your Vindje as lost. Your phone makes a tag: the first 8 bytes of SHA-256 over `VINDJE LOST`, the secret and the 4 characters of the board ID. Your phone gives that tag to a friend's Vindje over Bluetooth.
+3. The friend's Vindje sends the request when it hears the lost one, and passes it on to the rest of the group. Each of them repeats it when it hears the lost board, until that board says it is locked.
+4. The lost board checks the tag against its own secret and locks. It shows only the screen Kwijt, ignores messages, tells a computer on USB only its ID, and keeps sending its position. Friends see a red ring and a warning sign.
+5. To unlock: press **Van mij**, connect the owner's phone and enter the code. The phone proves it knows the secret. After that it writes a new one, so old requests don't work any more.
+
+Good to know:
+
+- It only works when the lost Vindje is on and in range of someone in the group.
+- The secret never goes over the radio. The tag does, encrypted for the group, and it can only lock that one board.
+- Without the owner's phone the board stays locked. The only way out is to erase its flash over USB: `pio run -e heltec_tracker -t erase`, then upload the firmware again. It then also has to join a new group, because the others drop its packets as replays.
+
+Extra Bluetooth characteristics, next to those in `../firmware/README.md`:
+
+| Characteristic | UUID | Access | Format |
+|---|---|---|---|
+| Unlock | `424f0002-…` | read, write | As before, but reads 2 on a lost board: the code was right, now write the secret |
+| Friends | `424f0005-…` | read, write | As before, up to 9 lines |
+| Colour | `424f0007-…` | read, write | 3 bytes: red, green, blue |
+| Secret | `424f0008-…` | write only | 16 bytes. Sets the secret, or unlocks a lost board when it is the same one |
+| Lock | `424f0009-…` | write only | 12 bytes: the ID of the lost board (4 characters), then the tag (8 bytes) |
+
+The bookkeeping has a test that runs on a computer: `c++ -std=c++17 -Wall -o /tmp/members_test test/members_test.cpp && /tmp/members_test`.
 
 ## GPS between buildings
 
@@ -98,11 +136,9 @@ Boards also send their real position on the demo group (`DE300001`), so two boar
 
 A fix with an HDOP above `MAX_HDOP` (5) is skipped, because buildings then block most of the sky and the position jumps. The last good fix stands in for up to `KEEP_FIX_MS` (20 s). After that the board has no position until a good fix comes in. Both values are a first guess: tune them with two boards in a narrow street.
 
-## Magnetometer (later)
+## Magnetometer
 
-`src/hal/heading.h/.cpp` is the place for it. Now it says "no magnetometer", and the Kompas works as described above. Once `heading_get()` returns a direction, the Kompas turns with you, also while you stand still. Nothing else has to change.
-
-Connect it to the same I2C bus as the ADXL345 (SDA 5, SCL 6, 3V3, GND). The steps are in the comment at the top of `heading.cpp`: detect, calibrate, `atan2`, tilt compensation with the ADXL345, smoothing.
+A GY-271 on the same I2C bus as the ADXL345 (SDA 5, SCL 6, 3V3, GND) turns the Kompas with you, also while you stand still. The firmware finds it by itself. Turn the board slowly once all the way round, flat, to calibrate it. Without the sensor the Kompas works as described above. The serial commands are at the top of `src/hal/heading.cpp`.
 
 ## Code structure
 
@@ -110,8 +146,9 @@ Connect it to the same I2C bus as the ADXL345 (SDA 5, SCL 6, 3V3, GND). The step
 src/core/core.h         what the UI may ask the LoRa side (one place, no radio code in the UI)
 src/core/core_lora.cpp  ../firmware/src/main.cpp, with the built-in screen drawing replaced
                         by "something changed" notifications + the core.h functions at the end
+src/core/members.h      who is in the group, who is lost (plain C++, tested on a computer)
 src/core/core_stub.cpp  pretend core for boards without LoRa (DevKit)
-src/app/settings.*      name / presets / group for the screens (forwards to core), colour
+src/app/settings.*      name / colour / presets / group for the screens (forwards to core)
 src/app/people.*        friends + boards heard, with a colour each
 src/app/chat.*          the last 12 chat messages (RAM)
 src/boards/             pins per board
@@ -178,7 +215,7 @@ The firmware includes a central power manager (`src/hal/power.*`) that cuts idle
 | `ultra` | 80 / 160 / 80 | 10 s / 20 s | Off *(held in reset; `PWR BUILTIN on` overrides)* | Duty-cycled while sleeping | Enabled |
 
 Other automatic savings in all modes:
-* **On-demand BLE:** NimBLE is initialized only when opening Setup (`Buddy-XXXX` pairing) and fully deinitialized (`NimBLEDevice::deinit(true)`) when Setup closes.
+* **On-demand BLE:** NimBLE is initialized only when opening Setup (`Vindje-XXXX` pairing) and fully deinitialized (`NimBLEDevice::deinit(true)`) when Setup closes.
 * **Magnetometer:** Active ODR lowered from 200 Hz to 50 Hz (15 Hz on HMC5883L); put into hardware standby whenever the screen sleeps or you are not on the Kompas screen (calibration preserved in RAM/NVS).
 * **Built-in 0.96" TFT:** Skips redraws when disabled or sleeping; automatically re-initializes if `VEXT` was power-gated during GNSS duty cycling.
 * **Battery telemetry (Heltec Wireless Tracker V1.1):** Reads the onboard 390 kΩ / 100 kΩ VBAT divider on **GPIO 1** switched by **GPIO 2** (active HIGH only during measurement, 0 µA idle), smoothed and mapped to a 1S LiPo discharge curve, shown in the top-right corner of the UI and built-in status screen with a low-battery warning below 15%.

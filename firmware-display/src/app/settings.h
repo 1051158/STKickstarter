@@ -1,9 +1,9 @@
 #pragma once
 /*
- * What the screens read and change. Name, presets and group live in the core
+ * What the screens read and change. Name, colour, presets and group live in the core
  * (core/core.h, NVS namespace "lora") so the phone app, the Mac app and the
- * touch screen all see the same values. Only UI-only things (colour, whether
- * onboarding is done) are stored here, in namespace "kickstarter".
+ * touch screen all see the same values. Only whether onboarding is done is
+ * stored here, in namespace "kickstarter".
  */
 #include <Arduino.h>
 #include "core/core.h"
@@ -41,5 +41,5 @@ void group_leave();
 
 /* ---- storage ---- */
 void settings_load();
-void settings_save();      // colour, onboarded
+void settings_save();      // onboarded, and the colour to the core
 void settings_reset();     // UI settings only: name, group and presets stay

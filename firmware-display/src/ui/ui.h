@@ -5,11 +5,12 @@
  *
  *   first boot:  Naam ("Geef je device een naam") <-> Kleur ("Kies een kleur")
  *   swipe:       Kompas  <->  Contacten  <->  Berichten
+ *   lost:        Kwijt, until the owner's phone unlocks it
  *   Contacten:   tap "Groep" -> Groep (group, your name, phone) -> Koppel
  */
 #include <lvgl.h>
 
-enum class Screen : uint8_t { Naam, Kleur, Kompas, Contacten, Berichten, Groep, Koppel };
+enum class Screen : uint8_t { Naam, Kleur, Kompas, Contacten, Berichten, Groep, Koppel, Kwijt };
 
 void   ui_init();                 // after display_init() and settings_load()
 void   ui_show(Screen s);         // build and show a screen
@@ -35,6 +36,7 @@ void screen_contacten(lv_obj_t *c);
 void screen_berichten(lv_obj_t *c);
 void screen_groep(lv_obj_t *c);
 void screen_koppel(lv_obj_t *c);
+void screen_kwijt(lv_obj_t *c);
 
 /* Live screens: update in place; return true when the screen must be rebuilt. */
 bool screen_kompas_update();

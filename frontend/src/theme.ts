@@ -1,13 +1,16 @@
-import type { CSSProperties } from 'react';
+import type { TextStyle } from 'react-native';
 
 export const colors = {
+  background: '#070939',
   text: '#FFFFFF',
-  textSecondary: '#A4A4A4',
+  textSecondary: '#B8B8CC',
+  placeholder: 'rgba(255, 255, 255, 0.55)',
   error: '#FFB4B4',
   glass: 'rgba(251, 252, 253, 0.16)',
   glassMuted: 'rgba(251, 252, 253, 0.08)',
   glassActive: 'rgba(251, 252, 253, 0.26)',
   glassBorder: 'rgba(255, 255, 255, 0.2)',
+  badge: 'rgba(20, 18, 80, 0.85)',
   focusBorder: 'rgba(255, 255, 255, 0.7)',
   danger: '#FF4B6E',
   dangerBg: 'rgba(255, 75, 110, 0.14)',
@@ -31,8 +34,7 @@ export const space = {
   card: 20,
   inputInset: 27,
   l: 32,
-  contentTop: 112,
-  navBottom: 44,
+  contentTop: 48,
 };
 
 export const radius = {
@@ -46,29 +48,30 @@ export const size = {
   control: 58,
   presetRow: 52,
   button: 175,
-  circle: 150,
+  circle: 132,
   avatar: 116,
+  avatarSmall: 40,
   avatarBadge: 34,
-  navItemWidth: 80,
-  navItemHeight: 46,
+  wheel: 216,
+  wheelDot: 28,
   iconSmall: 14,
   icon: 20,
-  iconLarge: 64,
+  iconLarge: 56,
+  touch: 44,
 };
 
-const family = '-apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
-
 export const font = {
-  title: { fontFamily: family, fontSize: 40, lineHeight: '48px', fontWeight: 400 },
-  subtitle: { fontFamily: family, fontSize: 14, lineHeight: '17px', fontWeight: 400 },
-  body: { fontFamily: family, fontSize: 16, lineHeight: '19px', fontWeight: 400 },
-  button: { fontFamily: family, fontSize: 16, lineHeight: '19px', fontWeight: 600 },
-  label: { fontFamily: family, fontSize: 12, lineHeight: '15px', fontWeight: 400 },
-  nav: { fontFamily: family, fontSize: 12, lineHeight: '15px', fontWeight: 300 },
-  pin: { fontFamily: family, fontSize: 28, lineHeight: '34px', fontWeight: 700 },
-} satisfies Record<string, CSSProperties>;
+  title: { fontSize: 40, lineHeight: 48 },
+  heading: { fontSize: 28, lineHeight: 34 },
+  subtitle: { fontSize: 15, lineHeight: 20 },
+  body: { fontSize: 16, lineHeight: 21 },
+  button: { fontSize: 16, lineHeight: 21, fontWeight: '600' },
+  label: { fontSize: 13, lineHeight: 17 },
+  pin: { fontSize: 28, lineHeight: 34, fontWeight: '700', fontVariant: ['tabular-nums'] },
+} satisfies Record<string, TextStyle>;
 
 export const layout = {
   borderWidth: 1,
   disabledOpacity: 0.4,
+  pressedOpacity: 0.7,
 };

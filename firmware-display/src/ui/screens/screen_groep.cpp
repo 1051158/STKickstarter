@@ -93,7 +93,7 @@ void screen_groep(lv_obj_t *c) {
     // the built-in demo group (serial "GROUP demo", ID DE300001): chat and location
     // work, but its key is public, so anyone with a board can read along
     small(col, "Nu: demo-groep. Iedereen met een board kan meelezen.");
-    small(col, "Maak een groep of doe mee:");
+    small(col, "Met de app: kies Koppel telefoon. Zonder app:");
     th_field(col, 0, 0, W, in_name, "Groepsnaam", name_tap, nullptr);
     th_field(col, 0, 0, W, in_pin, "PIN", pin_tap, nullptr);
     th_button(col, 0, 0, W, "Deelnemen", join, nullptr);

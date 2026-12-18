@@ -20,6 +20,15 @@ lv_obj_t *ui_label(lv_obj_t *parent, const char *txt, const lv_font_t *font, lv_
   return l;
 }
 
+lv_obj_t *ui_centred(lv_obj_t *parent, const char *txt, const lv_font_t *font, uint32_t color, int32_t y) {
+  lv_obj_t *l = ui_label(parent, txt, font, lv_color_hex(color));
+  lv_obj_set_width(l, 112);
+  lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+  lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+  lv_obj_set_pos(l, 8, y);
+  return l;
+}
+
 void ui_clickable(lv_obj_t *o, lv_event_cb_t cb, void *user_data) {
   lv_obj_add_flag(o, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_flag(o, LV_OBJ_FLAG_EVENT_BUBBLE);        // the screen still sees swipes

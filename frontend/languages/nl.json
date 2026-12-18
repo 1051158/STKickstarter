@@ -1,0 +1,5 @@
+{
+  "ios": {
+    "NSBluetoothAlwaysUsageDescription": "Vindje gebruikt Bluetooth om je Vindje te koppelen."
+  }
+}

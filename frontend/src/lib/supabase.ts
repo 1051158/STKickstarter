@@ -1,6 +1,7 @@
 // Lightweight Supabase client (Auth + PostgREST + Realtime Broadcast) using native fetch & WebSocket.
-// Replaces the full @supabase/supabase-js bundle (~250 KB with unused Storage/Functions/WebAuthn/MFA)
-// while remaining 100% wire- and localStorage-compatible with Supabase.
+// Replaces the full @supabase/supabase-js bundle (~250 KB with unused Storage/Functions/WebAuthn/MFA).
+import type { UserProfile } from './profile';
+import { loadSecret, saveSecret } from './store';
 
 const rawUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
 const key = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
@@ -13,20 +14,6 @@ if (!rawUrl || !key) {
 
 const baseUrl = rawUrl.replace(/\/+$/, '');
 const apiKey: string = key;
-
-// Warm up TCP + TLS connection to Supabase as early as possible on web.
-if (typeof document !== 'undefined' && document.head) {
-  try {
-    const origin = new URL(baseUrl).origin;
-    const link = document.createElement('link');
-    link.rel = 'preconnect';
-    link.href = origin;
-    link.crossOrigin = 'anonymous';
-    document.head.appendChild(link);
-  } catch {
-    // ignore invalid URLs
-  }
-}
 
 export type Room = {
   id: string;
@@ -43,7 +30,9 @@ export type Member = {
   user_id: string;
   display_name: string;
   joined_at: string;
-  device_id: string | null; // the member's board, as in Buddy-<ID>
+  device_id: string | null; // the member's board, as in Vindje-<ID>
+  color: string | null; // #RRGGBB
+  lost_at: string | null; // when its owner marked the board as lost
 };
 
 type StoredSession = {
@@ -54,49 +43,29 @@ type StoredSession = {
   user: { id: string };
 };
 
-// Matches @supabase/supabase-js default storage key so existing browser sessions stay signed in.
-const storageKey = (() => {
-  try {
-    const host = new URL(baseUrl).hostname.split('.')[0];
-    return `sb-${host}-auth-token`;
-  } catch {
-    return 'sb-auth-token';
-  }
-})();
+const SESSION_KEY = 'session';
 
 let memSession: StoredSession | null = null;
 let pendingAuth: Promise<StoredSession> | null = null;
 
-function readStoredSession(): StoredSession | null {
-  if (memSession) return memSession;
-  if (typeof localStorage === 'undefined') return null;
-  try {
-    const raw = localStorage.getItem(storageKey);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as StoredSession;
-    if (parsed?.access_token && parsed?.user?.id) {
-      memSession = parsed;
-      return parsed;
-    }
-  } catch {
-    // ignore corrupt storage
-  }
-  return null;
+const readStoredSession = () => (memSession ??= loadSecret<StoredSession>(SESSION_KEY));
+
+function saveSession({ access_token, refresh_token, expires_at, expires_in, user }: StoredSession): StoredSession {
+  expires_at ??= expires_in && Math.floor(Date.now() / 1000) + expires_in;
+  memSession = { access_token, refresh_token, expires_at, user: { id: user.id } };
+  saveSecret(SESSION_KEY, memSession);
+  return memSession;
 }
 
-function saveSession(session: StoredSession): StoredSession {
-  if (!session.expires_at && session.expires_in) {
-    session.expires_at = Math.floor(Date.now() / 1000) + session.expires_in;
+// An error the server answered with, as opposed to no connection. VJ codes come from our own database functions.
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    public code: string | undefined,
+    message: string,
+  ) {
+    super(message);
   }
-  memSession = session;
-  if (typeof localStorage !== 'undefined') {
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(session));
-    } catch {
-      // ignore quota/private-mode errors
-    }
-  }
-  return session;
 }
 
 function isFresh(session: StoredSession): boolean {
@@ -112,7 +81,7 @@ async function authRequest(path: string, body: Record<string, unknown>): Promise
   });
   const json = await res.json().catch(() => ({}));
   if (!res.ok || !json?.access_token || !json?.user?.id) {
-    throw new Error(json?.msg || json?.error_description || json?.message || 'Sign-in failed.');
+    throw new ApiError(res.status, json?.error_code, json?.msg || json?.error_description || json?.message || 'Sign-in failed.');
   }
   return saveSession(json as StoredSession);
 }
@@ -126,8 +95,9 @@ async function ensureSession(): Promise<StoredSession> {
       if (existing?.refresh_token) {
         try {
           return await authRequest('token?grant_type=refresh_token', { refresh_token: existing.refresh_token });
-        } catch {
-          // refresh token invalid/expired; fall through to anonymous sign-in
+        } catch (e) {
+          // Only when the server says the token is no good. A new sign-in is a new person, who is in no group.
+          if (!(e instanceof ApiError && [400, 401, 403].includes(e.status))) throw e;
         }
       }
       return await authRequest('signup', {});
@@ -138,10 +108,7 @@ async function ensureSession(): Promise<StoredSession> {
   return pendingAuth;
 }
 
-export function getCachedUserId(): string | null {
-  const s = readStoredSession();
-  return s && isFresh(s) ? s.user.id : null;
-}
+export const cachedUserId = () => readStoredSession()?.user.id ?? null;
 
 export async function ensureUserId(): Promise<string> {
   const session = await ensureSession();
@@ -167,7 +134,7 @@ async function rest<T>(path: string, init?: { method?: string; body?: unknown; s
   const text = await res.text();
   const data = text ? JSON.parse(text) : null;
   if (!res.ok) {
-    throw new Error(data?.message || data?.hint || data?.error || `Request failed (${res.status})`);
+    throw new ApiError(res.status, data?.code, data?.message || data?.hint || data?.error || `Request failed (${res.status})`);
   }
   return data as T;
 }
@@ -177,7 +144,7 @@ export type RoomWithMembers = Room & { room_members: Member[] };
 // Fetches the latest room, its presets, and all its members in a single HTTP round trip.
 export async function fetchLatestRoomWithMembers(): Promise<{ room: Room; members: Member[] } | null> {
   const rows = await rest<RoomWithMembers[]>(
-    'rooms?select=*,room_members(user_id,display_name,joined_at,device_id)&order=created_at.desc&limit=1',
+    'rooms?select=*,room_members(user_id,display_name,joined_at,device_id,color,lost_at)&order=created_at.desc&limit=1',
   );
   const first = rows?.[0];
   if (!first) return null;
@@ -186,44 +153,17 @@ export async function fetchLatestRoomWithMembers(): Promise<{ room: Room; member
   return { room, members };
 }
 
-export async function fetchRoomMembers(roomId: string): Promise<Member[]> {
-  return rest<Member[]>(
-    `room_members?select=user_id,display_name,joined_at,device_id&room_id=eq.${encodeURIComponent(roomId)}&order=joined_at.asc`,
-  );
-}
-
-export async function fetchRoomPresets(roomId: string): Promise<string[]> {
-  const row = await rest<{ presets: string[] }>(
-    `rooms?select=presets&id=eq.${encodeURIComponent(roomId)}`,
-    { single: true },
-  );
-  return row.presets;
-}
-
-export type RoomSetupData = {
-  presets: string[];
-  room_members: Pick<Member, 'user_id' | 'display_name' | 'device_id'>[];
-};
-
-// Single joined query for Bluetooth setup (replaces 2 sequential queries).
-export async function fetchRoomSetupData(roomId: string): Promise<RoomSetupData> {
-  return rest<RoomSetupData>(
-    `rooms?select=presets,room_members(user_id,display_name,device_id)&id=eq.${encodeURIComponent(roomId)}`,
-    { single: true },
-  );
-}
-
-export async function joinRoom(name: string, pin: string, displayName: string): Promise<Room | null> {
+export async function joinRoom(name: string, pin: string, me: UserProfile): Promise<Room | null> {
   return rest<Room | null>('rpc/join_room', {
     method: 'POST',
-    body: { p_name: name, p_pin: pin, p_display_name: displayName },
+    body: { p_name: name, p_pin: pin, p_display_name: me.displayName, p_color: me.color },
   });
 }
 
-export async function createRoom(name: string, displayName: string): Promise<Room | null> {
+export async function createRoom(name: string, me: UserProfile): Promise<Room | null> {
   return rest<Room | null>('rpc/create_room', {
     method: 'POST',
-    body: { p_name: name, p_display_name: displayName },
+    body: { p_name: name, p_display_name: me.displayName, p_color: me.color },
   });
 }
 
@@ -241,6 +181,17 @@ export async function setDeviceId(roomId: string, deviceId: string): Promise<voi
   });
 }
 
+export async function setProfile(roomId: string, me: UserProfile): Promise<void> {
+  await rest<void>('rpc/set_profile', {
+    method: 'POST',
+    body: { p_room_id: roomId, p_display_name: me.displayName, p_color: me.color },
+  });
+}
+
+export async function setLost(roomId: string, lost: boolean): Promise<void> {
+  await rest<void>('rpc/set_lost', { method: 'POST', body: { p_room_id: roomId, p_lost: lost } });
+}
+
 export async function setRoomPresets(roomId: string, presets: string[]): Promise<void> {
   await rest<void>('rpc/set_room_presets', {
     method: 'POST',
@@ -249,10 +200,7 @@ export async function setRoomPresets(roomId: string, presets: string[]): Promise
 }
 
 // Lightweight Supabase Realtime private broadcast channel over native WebSocket (Phoenix vsn=1.0.0).
-export function subscribeRoom(
-  roomId: string,
-  handlers: { onMembersChanged: () => void; onPresetsChanged: () => void },
-): () => void {
+export function subscribeRoom(roomId: string, onChanged: () => void): () => void {
   let closed = false;
   let ws: WebSocket | null = null;
   let hbTimer: ReturnType<typeof setInterval> | null = null;
@@ -278,6 +226,7 @@ export function subscribeRoom(
     try {
       token = (await ensureSession()).access_token;
     } catch {
+      reconnectTimer = setTimeout(connect, Math.min(1000 * Math.pow(2, attempt++), 30000)); // no internet
       return;
     }
     if (closed) return;
@@ -290,6 +239,7 @@ export function subscribeRoom(
         socket.close();
         return;
       }
+      if (attempt) onChanged(); // something may have changed while we were away
       attempt = 0;
       const joinRef = String(++ref);
       socket.send(
@@ -321,8 +271,7 @@ export function subscribeRoom(
         const msg = JSON.parse(ev.data) as { topic?: string; event?: string; payload?: { event?: string } };
         if (msg.topic !== topic || msg.event !== 'broadcast') return;
         const broadcastEvent = msg.payload?.event;
-        if (broadcastEvent === 'members_changed') handlers.onMembersChanged();
-        else if (broadcastEvent === 'presets_changed') handlers.onPresetsChanged();
+        if (broadcastEvent === 'members_changed' || broadcastEvent === 'presets_changed') onChanged();
       } catch {
         // ignore malformed frames
       }
